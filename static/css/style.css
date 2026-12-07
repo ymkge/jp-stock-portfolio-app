@@ -7904,3 +7904,268 @@ body.dark-mode .scenario-continuation .scenario-item-header,
 .dark-mode .scenario-continuation .scenario-item-header {
     color: #fca5a5;
 }
+
+
+/* ========================================================
+ * 投資アノマリー 購入おすすめ率 & 情勢連動スタンス (#395)
+ * ======================================================== */
+.anomaly-buy-rec-card {
+    background: var(--card-bg, #ffffff);
+    border: 1px solid var(--border-color, #e2e8f0);
+    border-radius: 10px;
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04);
+}
+
+.anomaly-realtime-tag,
+.anomaly-seasonal-tag {
+    font-size: 0.72rem;
+    padding: 2px 8px;
+    border-radius: 9999px;
+    font-weight: 600;
+}
+
+.anomaly-realtime-tag {
+    background: rgba(14, 165, 233, 0.12);
+    color: #0284c7;
+    border: 1px solid rgba(14, 165, 233, 0.3);
+}
+
+.anomaly-seasonal-tag {
+    background: rgba(100, 116, 139, 0.12);
+    color: #475569;
+    border: 1px solid rgba(100, 116, 139, 0.25);
+}
+
+.anomaly-stance-badge {
+    font-size: 0.8rem;
+    font-weight: 700;
+    padding: 4px 10px;
+    border-radius: 6px;
+}
+
+.anomaly-stance-active {
+    background: rgba(16, 185, 129, 0.14);
+    color: #047857;
+    border: 1px solid rgba(16, 185, 129, 0.35);
+}
+
+.anomaly-stance-selective {
+    background: rgba(245, 158, 11, 0.14);
+    color: #b45309;
+    border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
+.anomaly-stance-cautious {
+    background: rgba(239, 68, 68, 0.14);
+    color: #b91c1c;
+    border: 1px solid rgba(239, 68, 68, 0.35);
+}
+
+.anomaly-score-row {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    margin: 6px 0;
+}
+
+.anomaly-score-value {
+    font-size: 1.75rem;
+    font-weight: 800;
+    line-height: 1;
+    min-width: 70px;
+    color: var(--text-color, #1e293b);
+}
+
+.anomaly-score-unit {
+    font-size: 0.95rem;
+    font-weight: 600;
+    margin-left: 2px;
+    opacity: 0.75;
+}
+
+.anomaly-progress-track {
+    flex: 1;
+    height: 12px;
+    background: rgba(148, 163, 184, 0.22);
+    border-radius: 9999px;
+    overflow: hidden;
+}
+
+.anomaly-progress-fill {
+    height: 100%;
+    border-radius: 9999px;
+    transition: width 0.35s ease;
+}
+
+.anomaly-progress-fill.bar-high {
+    background: linear-gradient(90deg, #10b981, #059669);
+}
+
+.anomaly-progress-fill.bar-mid {
+    background: linear-gradient(90deg, #f59e0b, #d97706);
+}
+
+.anomaly-progress-fill.bar-low {
+    background: linear-gradient(90deg, #ef4444, #dc2626);
+}
+
+.anomaly-factors-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.anomaly-factor-chip {
+    font-size: 0.76rem;
+    padding: 3px 8px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+}
+
+.anomaly-factor-chip.chip-base {
+    background: rgba(99, 102, 241, 0.08);
+    color: #4338ca;
+    border-color: rgba(99, 102, 241, 0.2);
+}
+
+.anomaly-factor-chip.chip-positive {
+    background: rgba(16, 185, 129, 0.1);
+    color: #047857;
+    border-color: rgba(16, 185, 129, 0.25);
+}
+
+.anomaly-factor-chip.chip-negative {
+    background: rgba(239, 68, 68, 0.1);
+    color: #b91c1c;
+    border-color: rgba(239, 68, 68, 0.25);
+}
+
+.anomaly-criteria-box {
+    padding: 10px 12px;
+    border-radius: 8px;
+    font-size: 0.86rem;
+    line-height: 1.5;
+}
+
+.anomaly-criteria-box.active {
+    background: rgba(16, 185, 129, 0.08);
+    border-left: 4px solid #10b981;
+}
+
+.anomaly-criteria-box.selective {
+    background: rgba(245, 158, 11, 0.08);
+    border-left: 4px solid #f59e0b;
+}
+
+.anomaly-criteria-box.cautious {
+    background: rgba(239, 68, 68, 0.08);
+    border-left: 4px solid #ef4444;
+}
+
+.anomaly-criteria-title {
+    font-weight: 700;
+    margin-bottom: 3px;
+    font-size: 0.85rem;
+}
+
+.anomaly-social-risk-box {
+    background: rgba(245, 158, 11, 0.09);
+    border: 1px solid rgba(245, 158, 11, 0.28);
+    border-radius: 6px;
+    padding: 8px 10px;
+}
+
+.anomaly-social-risk-title {
+    font-weight: 700;
+    font-size: 0.8rem;
+    color: #b45309;
+    margin-bottom: 3px;
+}
+
+.anomaly-social-risk-text {
+    font-size: 0.82rem;
+    line-height: 1.45;
+    color: var(--text-color, #334155);
+}
+
+.anomaly-cal-rec-badge {
+    display: inline-block;
+    font-size: 0.72rem;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 4px;
+}
+
+.anomaly-cal-rec-badge.cal-rec-high {
+    background: rgba(16, 185, 129, 0.14);
+    color: #047857;
+}
+
+.anomaly-cal-rec-badge.cal-rec-mid {
+    background: rgba(245, 158, 11, 0.14);
+    color: #b45309;
+}
+
+.anomaly-cal-rec-badge.cal-rec-low {
+    background: rgba(239, 68, 68, 0.14);
+    color: #b91c1c;
+}
+
+/* ダークモード対応 (#395) */
+[data-theme="dark"] .anomaly-buy-rec-card,
+body.dark-mode .anomaly-buy-rec-card,
+.dark-mode .anomaly-buy-rec-card {
+    background: #1e293b;
+    border-color: #334155;
+}
+
+[data-theme="dark"] .anomaly-score-value,
+body.dark-mode .anomaly-score-value,
+.dark-mode .anomaly-score-value,
+[data-theme="dark"] .anomaly-social-risk-text,
+body.dark-mode .anomaly-social-risk-text,
+.dark-mode .anomaly-social-risk-text {
+    color: #f1f5f9;
+}
+
+[data-theme="dark"] .anomaly-realtime-tag,
+body.dark-mode .anomaly-realtime-tag {
+    color: #38bdf8;
+}
+
+[data-theme="dark"] .anomaly-seasonal-tag,
+body.dark-mode .anomaly-seasonal-tag {
+    color: #cbd5e1;
+}
+
+[data-theme="dark"] .anomaly-stance-active,
+body.dark-mode .anomaly-stance-active,
+[data-theme="dark"] .anomaly-factor-chip.chip-positive,
+body.dark-mode .anomaly-factor-chip.chip-positive,
+[data-theme="dark"] .anomaly-cal-rec-badge.cal-rec-high,
+body.dark-mode .anomaly-cal-rec-badge.cal-rec-high {
+    color: #6ee7b7;
+}
+
+[data-theme="dark"] .anomaly-stance-selective,
+body.dark-mode .anomaly-stance-selective,
+[data-theme="dark"] .anomaly-social-risk-title,
+body.dark-mode .anomaly-social-risk-title,
+[data-theme="dark"] .anomaly-cal-rec-badge.cal-rec-mid,
+body.dark-mode .anomaly-cal-rec-badge.cal-rec-mid {
+    color: #fcd34d;
+}
+
+[data-theme="dark"] .anomaly-stance-cautious,
+body.dark-mode .anomaly-stance-cautious,
+[data-theme="dark"] .anomaly-factor-chip.chip-negative,
+body.dark-mode .anomaly-factor-chip.chip-negative,
+[data-theme="dark"] .anomaly-cal-rec-badge.cal-rec-low,
+body.dark-mode .anomaly-cal-rec-badge.cal-rec-low {
+    color: #fca5a5;
+}
+
+[data-theme="dark"] .anomaly-factor-chip.chip-base,
+body.dark-mode .anomaly-factor-chip.chip-base {
+    color: #a5b4fc;
+}

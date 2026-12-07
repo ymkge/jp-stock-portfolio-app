@@ -774,6 +774,72 @@ def test_diagnose_anomaly_success_and_cache_issue298(policy_manager):
         assert mock_post.call_count == 2
 
 
+def test_diagnose_anomaly_social_context_json_issue395(policy_manager):
+    """Issue #395: diagnose_anomaly の社会的情勢コンテキスト連携・JSONパース・クリッピング・フォールバック検証"""
+    policy_manager.save_config(api_key="test_api_key_dummy_395")
+    service = LLMDiagnosisService(policy_manager=policy_manager)
+
+    anomaly_info = {
+        "title": "Sell in May",
+        "summary": "5月に売れ",
+        "risk_level": "high",
+        "reasons": ["決算通過"],
+        "actions": "ポジション調整",
+        "buy_recommendation": {"score": 35, "stance_label": "🔴 購入控えめ"}
+    }
+    market_context = {"price": 38500.0, "change_pct": -1.5, "ma75_diff_pct": -2.1}
+    news_headlines = [{"title": "米金利上昇警戒で東京市場は軟調", "source": "日経"}]
+
+    # 1. 正常JSONパース & ai_adjustment の範囲クリッピング (-40 -> -25)
+    mock_json_text = """```json
+    {
+        "social_risk_summary": "米金利上昇と地政学リスクで軟調地合い。",
+        "ai_adjustment": -40,
+        "adjusted_stance": "購入控えめ・厳選のみ",
+        "target_stock_criteria": "将来性があり直近業績好調な割安株のみを厳選。",
+        "commentary": "5月の季節的警戒に加え米金利上昇が重荷のため守りを固めましょう。"
+    }
+    ```"""
+    mock_res_1 = MagicMock()
+    mock_res_1.status_code = 200
+    mock_res_1.json.return_value = {"candidates": [{"content": {"parts": [{"text": mock_json_text}]}}]}
+
+    with patch("requests.post", return_value=mock_res_1) as mock_post:
+        res = service.diagnose_anomaly(
+            month=5,
+            anomaly_info=anomaly_info,
+            force=True,
+            market_context=market_context,
+            news_headlines=news_headlines
+        )
+        assert res["error"] is False
+        assert res["ai_adjustment"] == -25  # -25〜+15にクリッピングされること
+        assert res["social_risk_summary"] == "米金利上昇と地政学リスクで軟調地合い。"
+        assert res["adjusted_stance"] == "購入控えめ・厳選のみ"
+        assert "割安株のみ" in res["target_stock_criteria"]
+        assert "守りを固めましょう" in res["commentary"]
+
+        # maxOutputTokens が 1024 以上であり、プロンプトにニュースが含まれること
+        sent_body = mock_post.call_args.kwargs.get("json", {})
+        assert sent_body["generationConfig"]["maxOutputTokens"] >= 1024
+        prompt_text = sent_body["contents"][0]["parts"][0]["text"]
+        assert "米金利上昇警戒で東京市場は軟調" in prompt_text
+        assert "38,500円" in prompt_text
+
+    # 2. JSON途中切れ・非JSON応答時の安全フォールバック
+    mock_res_2 = MagicMock()
+    mock_res_2.status_code = 200
+    mock_res_2.json.return_value = {"candidates": [{"content": {"parts": [{"text": "通常のテキスト解説のみ。"}]}}]}
+
+    with patch("requests.post", return_value=mock_res_2):
+        res_fb = service.diagnose_anomaly(month=5, anomaly_info=anomaly_info, force=True)
+        assert res_fb["error"] is False
+        assert res_fb["commentary"] == "通常のテキスト解説のみ。"
+        assert res_fb["ai_adjustment"] == 0
+        assert res_fb["social_risk_summary"] == ""
+        assert res_fb["target_stock_criteria"] == ""
+
+
 def test_diagnose_industry_daily_changes_no_api_key(tmp_path):
     """案件 #317: APIキー未設定時に diagnose_industry_daily_changes が NO_API_KEY を返却するか検証"""
     test_file = os.path.join(tmp_path, "no_key_policy_317.json")

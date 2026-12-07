@@ -6,7 +6,39 @@
 let anomalyData = null;
 let currentSelectedMonth = new Date().getMonth() + 1;
 let currentAnomalyTab = 'current'; // 'current' | 'calendar' | 'proverbs'
-let aiDiagnosisCache = {}; // { 1: { commentary: '...', diagnosed_at: '...', is_cached: true }, ... }
+let aiDiagnosisCache = {}; // { 1: { commentary: '...', social_risk_summary: '...', ai_adjustment: 0, ... }, ... }
+
+function escapeAnomalyHtml(str) {
+    if (str === null || str === undefined) return '';
+    return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function resolveAnomalyStanceInfo(score) {
+    if (score >= 70) {
+        return {
+            stance: 'active_buy',
+            label: '🟢 積極買い・好機',
+            badgeClass: 'anomaly-stance-active'
+        };
+    } else if (score >= 45) {
+        return {
+            stance: 'selective_dip',
+            label: '🟡 厳選・押し目買い',
+            badgeClass: 'anomaly-stance-selective'
+        };
+    } else {
+        return {
+            stance: 'cautious_defense',
+            label: '🔴 購入控えめ・厳選ディフェンス',
+            badgeClass: 'anomaly-stance-cautious'
+        };
+    }
+}
 
 document.addEventListener('DOMContentLoaded', () => {
     initAnomalyModal();
@@ -163,16 +195,60 @@ function renderCurrentMonthTab(container) {
         riskBadgeHtml = '<span class="badge bg-warning text-dark" style="font-size: 0.8rem;">🟡 中立・中リスク</span>';
     }
 
-    const reasonsListHtml = (item.reasons || []).map(r => `<li style="margin-bottom: 6px; line-height: 1.5;">${r}</li>`).join('');
+    const reasonsListHtml = (item.reasons || []).map(r => `<li style="margin-bottom: 6px; line-height: 1.5;">${escapeAnomalyHtml(r)}</li>`).join('');
 
     const cached = aiDiagnosisCache[currentSelectedMonth];
-    let commentaryContent = `『🤖 Gemini AIで${currentSelectedMonth}月を診断』ボタンを押すと、現在のアノマリーに基づくワンポイントアドバイスを生成します。`;
+    const buyRec = item.buy_recommendation || {
+        base_score: item.base_buy_score || 50,
+        score: item.base_buy_score || 50,
+        is_realtime_adjusted: false,
+        target_criteria: item.target_criteria || '',
+        factors: []
+    };
+
+    const aiAdj = (cached && typeof cached.ai_adjustment === 'number') ? cached.ai_adjustment : 0;
+    const displayScore = Math.max(10, Math.min(95, (buyRec.score || 50) + aiAdj));
+    const stanceInfo = resolveAnomalyStanceInfo(displayScore);
+    const displayStanceLabel = (cached && cached.adjusted_stance)
+        ? `${stanceInfo.label}（AI: ${escapeAnomalyHtml(cached.adjusted_stance)}）`
+        : stanceInfo.label;
+
+    const displayCriteria = (cached && cached.target_stock_criteria)
+        ? cached.target_stock_criteria
+        : (buyRec.target_criteria || item.target_criteria || '業績好調かつ割安な銘柄を厳選して検討してください。');
+
+    // 算出内訳チップ
+    const factorChips = (buyRec.factors || []).map(f => {
+        const cls = f.type === 'positive' ? 'chip-positive' : (f.type === 'negative' ? 'chip-negative' : 'chip-base');
+        return `<span class="anomaly-factor-chip ${cls}">${escapeAnomalyHtml(f.label)}: <strong>${escapeAnomalyHtml(f.impact_str)}</strong></span>`;
+    });
+    if (cached && aiAdj !== 0) {
+        const aiCls = aiAdj > 0 ? 'chip-positive' : 'chip-negative';
+        const aiSign = aiAdj > 0 ? `+${aiAdj}%` : `${aiAdj}%`;
+        factorChips.push(`<span class="anomaly-factor-chip ${aiCls}">🤖 AI社会情勢補正: <strong>${aiSign}</strong></span>`);
+    }
+    const factorChipsHtml = factorChips.join('');
+
+    const barColorClass = displayScore >= 70 ? 'bar-high' : (displayScore >= 45 ? 'bar-mid' : 'bar-low');
+    const criteriaBoxClass = displayScore < 45 ? 'anomaly-criteria-box cautious' : (displayScore >= 70 ? 'anomaly-criteria-box active' : 'anomaly-criteria-box selective');
+
+    let commentaryContent = `『🤖 Gemini AIで${currentSelectedMonth}月を診断』ボタンを押すと、現在の社会的情勢やニュースも加味したおすすめ率補正・銘柄選別アドバイスを生成します。`;
     let timeContent = '';
+    let socialRiskHtml = '';
 
     if (cached) {
-        commentaryContent = cached.commentary || commentaryContent;
+        commentaryContent = escapeAnomalyHtml(cached.commentary || commentaryContent);
         if (cached.diagnosed_at) {
-            timeContent = `${cached.is_cached ? '(キャッシュ)' : '(最新)'} ${cached.diagnosed_at} 更新`;
+            timeContent = `${cached.is_cached ? '(キャッシュ)' : '(最新)'} ${escapeAnomalyHtml(cached.diagnosed_at)} 更新`;
+        }
+        if (cached.social_risk_summary) {
+            const adjLabel = aiAdj !== 0 ? `（AI補正 ${aiAdj > 0 ? '+' : ''}${aiAdj}%）` : '（AI補正 ±0%）';
+            socialRiskHtml = `
+                <div class="anomaly-social-risk-box mb-2">
+                    <div class="anomaly-social-risk-title">🌍 現在の社会的情勢・マクロリスク評価 ${escapeAnomalyHtml(adjLabel)}</div>
+                    <div class="anomaly-social-risk-text">${escapeAnomalyHtml(cached.social_risk_summary)}</div>
+                </div>
+            `;
         }
     }
 
@@ -186,10 +262,37 @@ function renderCurrentMonthTab(container) {
                 <div>${riskBadgeHtml}</div>
             </div>
             <div class="fw-bold text-primary mb-1" style="font-size: 1.05rem;">
-                ${item.title || ''}
+                ${escapeAnomalyHtml(item.title || '')}
             </div>
             <div class="text-muted" style="font-size: 0.9rem;">
-                ${item.summary || ''}
+                ${escapeAnomalyHtml(item.summary || '')}
+            </div>
+        </div>
+
+        <!-- 📊 購入おすすめ率 & 投資スタンスカード (#395) -->
+        <div id="anomaly-buy-rec-card" class="anomaly-buy-rec-card card p-3 mb-3">
+            <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
+                <div class="d-flex align-items-center gap-2">
+                    <span class="fw-bold" style="font-size: 1rem;">📊 ${currentSelectedMonth}月の購入おすすめ率</span>
+                    ${buyRec.is_realtime_adjusted ? '<span class="anomaly-realtime-tag">リアルタイム市況反映</span>' : '<span class="anomaly-seasonal-tag">季節性ベース</span>'}
+                </div>
+                <span class="anomaly-stance-badge ${stanceInfo.badgeClass}">${displayStanceLabel}</span>
+            </div>
+
+            <div class="anomaly-score-row">
+                <div class="anomaly-score-value">${displayScore}<span class="anomaly-score-unit">%</span></div>
+                <div class="anomaly-progress-track">
+                    <div class="anomaly-progress-fill ${barColorClass}" style="width: ${displayScore}%;"></div>
+                </div>
+            </div>
+
+            <div class="anomaly-factors-list mt-2">
+                ${factorChipsHtml}
+            </div>
+
+            <div class="${criteriaBoxClass} mt-3">
+                <div class="anomaly-criteria-title">🎯 この時期の銘柄選別方針</div>
+                <div class="anomaly-criteria-text">${escapeAnomalyHtml(displayCriteria)}</div>
             </div>
         </div>
 
@@ -210,7 +313,7 @@ function renderCurrentMonthTab(container) {
                         ⚡ 個人投資家のアクション指針
                     </h5>
                     <div class="text-secondary" style="font-size: 0.88rem; line-height: 1.6;">
-                        ${item.actions || '慎重なポジション調整を心がけてください。'}
+                        ${escapeAnomalyHtml(item.actions || '慎重なポジション調整を心がけてください。')}
                     </div>
                 </div>
             </div>
@@ -219,9 +322,10 @@ function renderCurrentMonthTab(container) {
         <!-- AI相場環境×アノマリー診断カード -->
         <div id="anomaly-ai-commentary-card" class="card mt-3 p-3" style="background: rgba(99, 102, 241, 0.05); border: 1px solid rgba(99, 102, 241, 0.2); border-radius: 8px;">
             <div style="font-weight: 600; font-size: 0.9rem; color: var(--primary-color, #4f46e5); margin-bottom: 6px; display: flex; align-items: center; justify-content: space-between;">
-                <span class="d-flex align-items-center gap-1">🤖 Gemini AI ${currentSelectedMonth}月のアノマリーワンポイント解説</span>
+                <span class="d-flex align-items-center gap-1">🤖 Gemini AI ${currentSelectedMonth}月のアノマリー・情勢診断</span>
                 <span id="anomaly-ai-updated-at" class="text-muted fw-normal" style="font-size: 0.75rem;">${timeContent}</span>
             </div>
+            ${socialRiskHtml}
             <div id="anomaly-ai-commentary-text" style="font-size: 0.85rem; line-height: 1.5; color: var(--text-color, #334155);">
                 ${commentaryContent}
             </div>
@@ -252,6 +356,10 @@ function renderCalendarTab(container) {
             borderStyle = 'border: 2px solid var(--primary-color, #4f46e5); background: rgba(79, 70, 229, 0.05);';
         }
 
+        const buyRec = item.buy_recommendation || {};
+        const recScore = typeof buyRec.score === 'number' ? buyRec.score : (item.base_buy_score || 50);
+        const recBadgeCls = recScore >= 70 ? 'cal-rec-high' : (recScore >= 45 ? 'cal-rec-mid' : 'cal-rec-low');
+
         gridHtml += `
             <div class="col">
                 <div class="card h-100 p-2 anomaly-month-grid-card" onclick="selectAnomalyMonth(${m})" style="cursor: pointer; ${borderStyle} border-radius: 8px; transition: transform 0.15s ease;">
@@ -259,11 +367,14 @@ function renderCalendarTab(container) {
                         <span class="fw-bold" style="font-size: 0.95rem;">${m}月 ${isCurrent ? '<span class="badge bg-primary" style="font-size: 0.65rem;">今月</span>' : ''}</span>
                         <span style="font-size: 0.75rem;">${riskTag}</span>
                     </div>
-                    <div class="fw-bold text-truncate text-primary" style="font-size: 0.82rem;" title="${item.title || ''}">
-                        ${item.title || ''}
+                    <div class="mb-1">
+                        <span class="anomaly-cal-rec-badge ${recBadgeCls}">おすすめ度 ${recScore}%</span>
                     </div>
-                    <div class="text-muted text-truncate" style="font-size: 0.75rem; margin-top: 4px;" title="${item.summary || ''}">
-                        ${item.summary || ''}
+                    <div class="fw-bold text-truncate text-primary" style="font-size: 0.82rem;" title="${escapeAnomalyHtml(item.title || '')}">
+                        ${escapeAnomalyHtml(item.title || '')}
+                    </div>
+                    <div class="text-muted text-truncate" style="font-size: 0.75rem; margin-top: 4px;" title="${escapeAnomalyHtml(item.summary || '')}">
+                        ${escapeAnomalyHtml(item.summary || '')}
                     </div>
                 </div>
             </div>
@@ -333,27 +444,39 @@ async function fetchAnomalyAiDiagnosis(monthNum, force = true) {
         const result = await resp.json();
 
         if (result.error) {
-            textEl.innerHTML = `<span class="text-danger">⚠️ ${result.message}</span>`;
+            textEl.innerHTML = `<span class="text-danger">⚠️ ${escapeAnomalyHtml(result.message)}</span>`;
             return;
         }
 
         const commentaryText = result.commentary || '診断結果を取得できませんでした。';
-        textEl.innerText = commentaryText;
 
-        const timeStr = `${result.is_cached ? '(キャッシュ)' : '(最新)'} ${result.diagnosed_at || ''} 更新`;
-        if (timeEl) {
-            timeEl.innerText = timeStr;
-        }
-
-        // フロントエンドキャッシュに保存
+        // フロントエンドキャッシュに全項目を保存
         aiDiagnosisCache[monthNum] = {
             commentary: commentaryText,
+            social_risk_summary: result.social_risk_summary || '',
+            ai_adjustment: typeof result.ai_adjustment === 'number' ? result.ai_adjustment : 0,
+            adjusted_stance: result.adjusted_stance || '',
+            target_stock_criteria: result.target_stock_criteria || '',
             diagnosed_at: result.diagnosed_at || '',
             is_cached: result.is_cached || false
         };
+
+        // おすすめ率カードや社会的情勢ボックスを含めて現在タブを再描画
+        if (currentAnomalyTab === 'current' && currentSelectedMonth === monthNum) {
+            const container = document.getElementById('anomaly-modal-body-container');
+            if (container) {
+                renderCurrentMonthTab(container);
+            }
+        } else {
+            textEl.innerText = commentaryText;
+            const timeStr = `${result.is_cached ? '(キャッシュ)' : '(最新)'} ${result.diagnosed_at || ''} 更新`;
+            if (timeEl) {
+                timeEl.innerText = timeStr;
+            }
+        }
     } catch (err) {
         console.error('Failed to fetch anomaly AI diagnosis:', err);
-        textEl.innerHTML = `<span class="text-danger">⚠️ AI診断通信エラー: ${err.message}</span>`;
+        textEl.innerHTML = `<span class="text-danger">⚠️ AI診断通信エラー: ${escapeAnomalyHtml(err.message)}</span>`;
     } finally {
         if (btnRefreshAi) {
             btnRefreshAi.disabled = false;

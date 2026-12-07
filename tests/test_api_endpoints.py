@@ -2278,6 +2278,107 @@ def test_post_market_fibonacci_refresh_rebound_scenarios_issue393():
                 f.write(backup)
 
 
+def test_anomaly_buy_recommendation_issue395():
+    """Issue #395: GET /api/anomalies の購入おすすめ率・リアルタイム補正（当月のみ）・スタンス判定検証"""
+    from datetime import datetime, timezone, timedelta
+    jst = timezone(timedelta(hours=9))
+    # 2026年12月8日（SQ週の火曜日）を現在時刻としてモック
+    mock_now = datetime(2026, 12, 8, 10, 0, tzinfo=jst)
+    # 日経平均: 直近大幅下落 (-3.0%) かつ 75日線下回り (直近38000, 過去74日40000)
+    mock_hist = [{"closePrice": 38000.0}] + [{"closePrice": 40000.0} for _ in range(79)]
+
+    with patch("history_manager.get_now_jst", return_value=mock_now), \
+         patch("history_manager.get_historical_data_for_analysis", return_value=mock_hist):
+        res = client.get("/api/anomalies")
+        assert res.status_code == 200
+        data = res.json()
+        assert data["error"] is False
+        assert data["current_month"] == 12
+
+        monthly = data["monthly_anomalies"]
+        assert len(monthly) == 12
+
+        # 当月(12月: base=80)は メジャーSQ週(-5) + 急落(-10) + MA75下回り(-5) = 60% (厳選・押し目買い)
+        dec_rec = monthly["12"]["buy_recommendation"]
+        assert dec_rec["base_score"] == 80
+        assert dec_rec["is_realtime_adjusted"] is True
+        assert dec_rec["score"] == 60
+        assert dec_rec["stance"] == "selective_dip"
+        assert len(dec_rec["factors"]) >= 3
+
+        # 他月(例: 5月, 8月)はリアルタイム補正されず、購入控えめスタンスになること
+        may_rec = monthly["5"]["buy_recommendation"]
+        assert may_rec["is_realtime_adjusted"] is False
+        assert may_rec["score"] == may_rec["base_score"]
+        assert may_rec["stance"] == "cautious_defense"
+        assert "購入控えめ" in may_rec["stance_label"]
+        assert "購入控えめ" in may_rec["target_criteria"]
+
+        aug_rec = monthly["8"]["buy_recommendation"]
+        assert aug_rec["is_realtime_adjusted"] is False
+        assert aug_rec["stance"] == "cautious_defense"
+
+
+def test_anomaly_buy_recommendation_db_empty_fallback_issue395():
+    """Issue #395: DB履歴が空・欠損・75件未満でも GET /api/anomalies が安全にフォールバックすること"""
+    from datetime import datetime, timezone, timedelta
+    jst = timezone(timedelta(hours=9))
+    mock_now = datetime(2026, 4, 15, 10, 0, tzinfo=jst)
+
+    with patch("history_manager.get_now_jst", return_value=mock_now), \
+         patch("history_manager.get_historical_data_for_analysis", return_value=[]):
+        res = client.get("/api/anomalies")
+        assert res.status_code == 200
+        data = res.json()
+        apr_rec = data["monthly_anomalies"]["4"]["buy_recommendation"]
+        assert apr_rec["score"] == apr_rec["base_score"]
+        assert apr_rec["stance"] == "active_buy"
+
+
+def test_anomaly_ai_diagnosis_with_social_context_issue395():
+    """Issue #395: POST /api/ai-diagnosis/anomaly が当月時のみ最新ニュースと市場環境をLLMへ渡すこと"""
+    from datetime import datetime, timezone, timedelta
+    jst = timezone(timedelta(hours=9))
+    mock_now = datetime(2026, 5, 15, 10, 0, tzinfo=jst)
+    mock_news = [{"title": "円高進行で輸出株に警戒感", "source": "Reuters"}]
+    mock_hist = [{"closePrice": 37000.0}, {"closePrice": 38000.0}]
+
+    with patch("history_manager.get_now_jst", return_value=mock_now), \
+         patch("history_manager.get_historical_data_for_analysis", return_value=mock_hist), \
+         patch("scraper.fetch_market_news_headlines", return_value=mock_news) as mock_fetch_news, \
+         patch("llm_service.LLMDiagnosisService.diagnose_anomaly") as mock_diag:
+        mock_diag.return_value = {
+            "error": False,
+            "month": 5,
+            "commentary": "テスト解説",
+            "social_risk_summary": "円高警戒",
+            "ai_adjustment": -10,
+            "adjusted_stance": "購入控えめ",
+            "target_stock_criteria": "割安好業績株のみ"
+        }
+
+        # 1. 当月(5月)のリクエスト → ニュースと市場コンテキストが渡される
+        res_cur = client.post("/api/ai-diagnosis/anomaly", json={"month": 5, "force": True})
+        assert res_cur.status_code == 200
+        assert mock_fetch_news.call_count == 1
+        # force=False (30分キャッシュ活用) で呼ばれていること
+        assert mock_fetch_news.call_args.kwargs.get("force") is False
+        diag_kwargs = mock_diag.call_args.kwargs
+        assert diag_kwargs["news_headlines"] == mock_news
+        assert diag_kwargs["market_context"]["price"] == 37000.0
+
+        # 2. 他月(11月)のリクエスト → 当月のニュース・市場環境は渡されない(None)
+        mock_diag.reset_mock()
+        mock_fetch_news.reset_mock()
+        res_other = client.post("/api/ai-diagnosis/anomaly", json={"month": 11, "force": True})
+        assert res_other.status_code == 200
+        assert mock_fetch_news.call_count == 0
+        other_kwargs = mock_diag.call_args.kwargs
+        assert other_kwargs["news_headlines"] is None
+        assert other_kwargs["market_context"] is None
+
+
+
 
 
 

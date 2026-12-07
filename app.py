@@ -3405,28 +3405,216 @@ class AnomalyLLMRequest(BaseModel):
     force: bool = False
 
 
+def _load_anomaly_rules_data() -> Dict[str, Any]:
+    """data/anomaly_rules.json を読み込む内部ヘルパー"""
+    anomalies_file = os.path.join(os.path.dirname(__file__), "data", "anomaly_rules.json")
+    if os.path.exists(anomalies_file):
+        try:
+            with open(anomalies_file, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as fe:
+            logger.error(f"Failed to read anomaly_rules.json: {fe}")
+    return {}
+
+
+def _resolve_anomaly_stance(score: int) -> Dict[str, str]:
+    """購入おすすめ率 (0-100) に応じた投資スタンス・ラベル・方針を返却する (#395)"""
+    if score >= 70:
+        return {
+            "stance": "active_buy",
+            "stance_label": "🟢 積極買い・好機",
+            "default_criteria": "市場の追い風が期待できる時期。成長株・主力株・高配当株まで幅広い新規投資が有効。"
+        }
+    elif score >= 45:
+        return {
+            "stance": "selective_dip",
+            "stance_label": "🟡 厳選・押し目買い",
+            "default_criteria": "方向感が交錯しやすい時期。業績裏付けのある好決算銘柄や高配当株の押し目のみを厳選狙い。"
+        }
+    else:
+        return {
+            "stance": "cautious_defense",
+            "stance_label": "🔴 購入控えめ・厳選ディフェンス",
+            "default_criteria": "警戒度が高い時期。新規買いは控えめとし、将来性あり×直近業績好調の割安株のみを厳選（キャッシュ厚め維持）。"
+        }
+
+
+def _get_n225_momentum_snapshot() -> Dict[str, Any]:
+    """
+    DBキャッシュから日経平均(998407.O)の直近価格・前日比・MA75乖離を軽量取得する (#395)。
+    外部通信は一切行わず、欠損・件数不足時は安全な空/Noneを返す。
+    """
+    try:
+        histories = history_manager.get_historical_data_for_analysis("998407.O", limit=80) or []
+    except Exception as e:
+        logger.warning(f"Failed to load 998407.O history for anomaly recommendation: {e}")
+        return {}
+
+    prices: List[float] = []
+    for h in histories:
+        try:
+            raw_val = h.get("closePrice") or h.get("price") or h.get("close")
+            if raw_val in (None, "", "N/A", "--", "-"):
+                continue
+            p = float(str(raw_val).replace(",", ""))
+            if p > 0:
+                prices.append(p)
+        except (ValueError, TypeError):
+            continue
+
+    if not prices:
+        return {}
+
+    cur_p = prices[0]
+    chg_pct: Optional[float] = None
+    if len(prices) >= 2 and prices[1] > 0:
+        chg_pct = round((cur_p - prices[1]) / prices[1] * 100.0, 2)
+
+    ma75: Optional[float] = None
+    ma75_diff_pct: Optional[float] = None
+    if len(prices) >= 75:
+        ma75 = round(sum(prices[:75]) / 75.0, 2)
+        if ma75 > 0:
+            ma75_diff_pct = round((cur_p - ma75) / ma75 * 100.0, 2)
+
+    return {
+        "price": cur_p,
+        "change_pct": chg_pct,
+        "ma75": ma75,
+        "ma75_diff_pct": ma75_diff_pct
+    }
+
+
+def _calculate_anomaly_buy_recommendation(
+    month_info: Dict[str, Any],
+    is_current_month: bool = False,
+    anomaly_context: Optional[Dict[str, Any]] = None,
+    market_snapshot: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    """
+    該当月の「購入おすすめ率 (10%〜95%)」と投資スタンス・銘柄選別方針を算出する (#395)。
+    当月の場合のみ日柄・市場モメンタムのリアルタイム定量補正を加える。
+    """
+    try:
+        base_score = int(month_info.get("base_buy_score", 50))
+    except (ValueError, TypeError):
+        base_score = 50
+    base_score = max(10, min(95, base_score))
+
+    factors = [
+        {
+            "label": "季節性・アノマリー基準",
+            "impact": base_score,
+            "impact_str": f"基準 {base_score}%",
+            "type": "base"
+        }
+    ]
+
+    score = float(base_score)
+
+    if is_current_month:
+        # 1. 日柄・需給補正
+        if anomaly_context:
+            if anomaly_context.get("is_major_sq"):
+                score -= 5
+                factors.append({
+                    "label": "メジャーSQ週 (先物乱高下警戒)",
+                    "impact": -5,
+                    "impact_str": "-5%",
+                    "type": "negative"
+                })
+            elif anomaly_context.get("is_sq_week"):
+                score -= 3
+                factors.append({
+                    "label": "オプションSQ週 (需給波乱注意)",
+                    "impact": -3,
+                    "impact_str": "-3%",
+                    "type": "negative"
+                })
+
+        # 2. 市場モメンタム補正 (DBキャッシュのN225)
+        snap = market_snapshot if market_snapshot is not None else _get_n225_momentum_snapshot()
+        if snap:
+            chg_pct = snap.get("change_pct")
+            if chg_pct is not None and chg_pct <= -2.0:
+                score -= 10
+                factors.append({
+                    "label": f"日経平均急落警戒 (前日比 {chg_pct:+.1f}%)",
+                    "impact": -10,
+                    "impact_str": "-10%",
+                    "type": "negative"
+                })
+
+            ma75_diff = snap.get("ma75_diff_pct")
+            if ma75_diff is not None:
+                if ma75_diff < 0:
+                    score -= 5
+                    factors.append({
+                        "label": f"日経平均が75日線下回り ({ma75_diff:+.1f}%)",
+                        "impact": -5,
+                        "impact_str": "-5%",
+                        "type": "negative"
+                    })
+                elif ma75_diff >= 0:
+                    score += 5
+                    factors.append({
+                        "label": f"日経平均が75日線上維持 ({ma75_diff:+.1f}%)",
+                        "impact": 5,
+                        "impact_str": "+5%",
+                        "type": "positive"
+                    })
+
+    final_score = int(round(max(10.0, min(95.0, score))))
+    stance_info = _resolve_anomaly_stance(final_score)
+    target_criteria = str(month_info.get("target_criteria") or stance_info["default_criteria"])
+
+    return {
+        "base_score": base_score,
+        "score": final_score,
+        "is_realtime_adjusted": is_current_month,
+        "stance": stance_info["stance"],
+        "stance_label": stance_info["stance_label"],
+        "target_criteria": target_criteria,
+        "factors": factors
+    }
+
+
 @app.get("/api/anomalies")
 def get_market_anomalies():
-    """1月〜12月の月別アノマリーおよび相場格言データを返却する API (#298)"""
+    """1月〜12月の月別アノマリー、購入おすすめ率、および相場格言データを返却する API (#298, #395)"""
     try:
-        current_m = datetime.now().month
-        anomalies_file = os.path.join(os.path.dirname(__file__), "data", "anomaly_rules.json")
-        
-        data = {}
-        if os.path.exists(anomalies_file):
-            try:
-                with open(anomalies_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            except Exception as fe:
-                logger.error(f"Failed to read anomaly_rules.json: {fe}")
+        now_jst = history_manager.get_now_jst()
+        current_m = now_jst.month
+        data = _load_anomaly_rules_data()
 
-        monthly_map = data.get("monthly_anomalies", {})
+        raw_monthly_map = data.get("monthly_anomalies", {})
         proverbs = data.get("market_proverbs", [])
+
+        anomaly_context = _build_current_anomaly_context(dt=now_jst, monthly_map=raw_monthly_map)
+        market_snapshot = _get_n225_momentum_snapshot()
+
+        enriched_monthly_map: Dict[str, Any] = {}
+        for k, item in raw_monthly_map.items():
+            if not isinstance(item, dict):
+                continue
+            item_copy = dict(item)
+            try:
+                m_num = int(item_copy.get("month", k))
+            except (ValueError, TypeError):
+                m_num = 0
+            is_cur = (m_num == current_m)
+            item_copy["buy_recommendation"] = _calculate_anomaly_buy_recommendation(
+                item_copy,
+                is_current_month=is_cur,
+                anomaly_context=anomaly_context if is_cur else None,
+                market_snapshot=market_snapshot if is_cur else None
+            )
+            enriched_monthly_map[str(k)] = item_copy
 
         return {
             "error": False,
             "current_month": current_m,
-            "monthly_anomalies": monthly_map,
+            "monthly_anomalies": enriched_monthly_map,
             "market_proverbs": proverbs
         }
     except Exception as e:
@@ -3436,11 +3624,12 @@ def get_market_anomalies():
 
 @app.post("/api/ai-diagnosis/anomaly")
 def diagnose_market_anomaly(req: AnomalyLLMRequest):
-    """指定月（未指定時は現在月）のアノマリーに対する Gemini AI 診断ワンポイント解説を生成 (#298)"""
+    """指定月（未指定時は現在月）のアノマリーに対する Gemini AI 診断ワンポイント解説を生成 (#298, #395)"""
     try:
-        current_m = datetime.now().month
+        now_jst = history_manager.get_now_jst()
+        current_m = now_jst.month
         target_month = req.month if req.month and 1 <= req.month <= 12 else current_m
-        
+
         anomalies_res = get_market_anomalies()
         monthly_map = anomalies_res.get("monthly_anomalies", {})
         target_info = monthly_map.get(str(target_month)) or monthly_map.get(target_month) or {
@@ -3452,7 +3641,24 @@ def diagnose_market_anomaly(req: AnomalyLLMRequest):
             "actions": "慎重なポートフォリオ管理"
         }
 
-        res = llm_service_instance.diagnose_anomaly(month=target_month, anomaly_info=target_info, force=req.force)
+        market_context = None
+        news_headlines = None
+        if target_month == current_m:
+            # 当月の場合のみ最新市況ニュース（30分キャッシュ活用）と市場環境をコンテキストとして渡す (#395)
+            try:
+                news_headlines = scraper.fetch_market_news_headlines(10, force=False)
+            except Exception as ne:
+                logger.warning(f"Failed to fetch news headlines for anomaly AI: {ne}")
+                news_headlines = []
+            market_context = _get_n225_momentum_snapshot()
+
+        res = llm_service_instance.diagnose_anomaly(
+            month=target_month,
+            anomaly_info=target_info,
+            force=req.force,
+            market_context=market_context,
+            news_headlines=news_headlines
+        )
         return res
     except HTTPException as he:
         raise he
@@ -3461,7 +3667,10 @@ def diagnose_market_anomaly(req: AnomalyLLMRequest):
         raise HTTPException(status_code=500, detail=f"アノマリーAI診断の実行に失敗しました: {str(e)}")
 
 
-def _build_current_anomaly_context(dt: Optional[datetime] = None) -> Dict[str, Any]:
+def _build_current_anomaly_context(
+    dt: Optional[datetime] = None,
+    monthly_map: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
     """
     現在日時（JST基準）に基づき、当月の月次アノマリーおよび日柄・需給特性
     （旬、五十日、SQ週、月末月初）のコンテキストを構築する (#363)。
@@ -3472,13 +3681,14 @@ def _build_current_anomaly_context(dt: Optional[datetime] = None) -> Dict[str, A
     month = dt.month
     day = dt.day
 
-    # 1. 月次アノマリーデータの取得
-    try:
-        anomalies_res = get_market_anomalies()
-        monthly_map = anomalies_res.get("monthly_anomalies", {})
-    except Exception as e:
-        logger.warning(f"Failed to fetch anomalies for context: {e}")
-        monthly_map = {}
+    # 1. 月次アノマリーデータの取得 (無限再帰防止のため直接ファイルロードまたは引数使用)
+    if monthly_map is None:
+        try:
+            data = _load_anomaly_rules_data()
+            monthly_map = data.get("monthly_anomalies", {})
+        except Exception as e:
+            logger.warning(f"Failed to fetch anomalies for context: {e}")
+            monthly_map = {}
 
     month_info = monthly_map.get(str(month)) or monthly_map.get(month) or {}
 

@@ -1315,9 +1315,17 @@ fit_levelの基準:
             logger.error(f"Failed to parse Market Fibonacci LLM response: {e}")
             return {"error": True, "message": f"AI応答の生成・パースに失敗しました: {e}"}
 
-    def diagnose_anomaly(self, month: int, anomaly_info: Dict[str, Any], force: bool = False) -> Dict[str, Any]:
+    def diagnose_anomaly(
+        self,
+        month: int,
+        anomaly_info: Dict[str, Any],
+        force: bool = False,
+        market_context: Optional[Dict[str, Any]] = None,
+        news_headlines: Optional[List[Dict[str, Any]]] = None
+    ) -> Dict[str, Any]:
         """
-        現在月のアノマリー情報に基づき、Gemini APIを用いてAIアノマリー診断ワンポイント解説を生成 (#298)
+        現在月のアノマリー情報および最新の社会的情勢・市場環境に基づき、
+        Gemini APIを用いてAIアノマリー診断（購入おすすめ率補正・推奨スタンス・解説）を生成 (#298, #395)
         """
         cache_key = f"anomaly_month_{month}"
         api_key = self.policy_manager.get_effective_api_key()
@@ -1342,9 +1350,46 @@ fit_levelの基準:
                 res["diagnosed_at"] = cached_entry["diagnosed_at_str"]
                 return res
 
+        buy_rec = anomaly_info.get("buy_recommendation") or {}
+        base_rec_score = buy_rec.get("score", anomaly_info.get("base_buy_score", 50))
+        base_stance = buy_rec.get("stance_label", "")
+
+        market_lines = []
+        if market_context and isinstance(market_context, dict):
+            n225_p = market_context.get("price")
+            n225_chg = market_context.get("change_pct")
+            ma75_diff = market_context.get("ma75_diff_pct")
+            if n225_p:
+                chg_str = f" (前日比 {n225_chg:+.2f}%)" if n225_chg is not None else ""
+                ma_str = f" / 75日線乖離 {ma75_diff:+.2f}%" if ma75_diff is not None else ""
+                market_lines.append(f"- 日経平均株価: {n225_p:,.0f}円{chg_str}{ma_str}")
+        market_info_text = "\n".join(market_lines) if market_lines else "- リアルタイム市場指標データなし（季節性ベースのみで評価）"
+
+        news_lines = []
+        if news_headlines and isinstance(news_headlines, list):
+            for idx, item in enumerate(news_headlines[:8], 1):
+                if isinstance(item, dict):
+                    title = str(item.get("title", "")).strip()
+                    source = str(item.get("source", "")).strip()
+                    if title:
+                        news_lines.append(f"{idx}. [{source}] {title}" if source else f"{idx}. {title}")
+                elif isinstance(item, str) and item.strip():
+                    news_lines.append(f"{idx}. {item.strip()}")
+        news_info_text = "\n".join(news_lines) if news_lines else "- 最新ニュース情報なし（対象月の一般的な季節性・アノマリーのみで評価してください）"
+
+        has_realtime_context = bool(market_lines or news_lines)
+
         system_instruction = (
-            "あなたは日本株およびグローバル株式市場の季節的傾向・アノマリーに精通したプロの投資アナリストです。"
-            "提供された月別アノマリーデータに基づき、個人投資家が今月意識すべき相場動向と心構え、注意点を具体的かつ簡潔（200文字程度）にアドバイスしてください。"
+            "あなたは日本株およびグローバル株式市場の季節的傾向・アノマリー・マクロ社会情勢に精通したプロの投資アナリストです。"
+            "提供された月別アノマリーデータと現在の市況・社会情勢ニュースに基づき、個人投資家が今月新規購入に動くべきか控えめにすべきかを判定し、"
+            "必ず指定のJSONフォーマットのみで回答してください。"
+        )
+
+        adjustment_rule = (
+            "現在の市場指標や社会的情勢ニュース（地政学リスク、金利・為替急変、景気減速懸念、政策期待等）を踏まえ、"
+            "基本おすすめ率に対する追加補正値 `ai_adjustment` を -25 〜 +15 の整数で判定してください。"
+            if has_realtime_context
+            else "リアルタイム市場情報がないため、`ai_adjustment` は 0 とし、季節性に基づいた評価を行ってください。"
         )
 
         user_content = f"""【対象月】: {month}月
@@ -1353,15 +1398,33 @@ fit_levelの基準:
 【リスクレベル】: {anomaly_info.get("risk_level", "")}
 【発生の背景・理由】: {", ".join(anomaly_info.get("reasons", []))}
 【立ち回り指針】: {anomaly_info.get("actions", "")}
+【現在の算出済み購入おすすめ率】: {base_rec_score}% ({base_stance})
 
-上記の{month}月のアノマリーに基づき、個人投資家に向けた今月の立ち回りワンポイント解説（200文字程度）を生成してください。"""
+### 【現在の市場環境】
+{market_info_text}
+
+### 【最新市況・社会的情勢ニュース】
+{news_info_text}
+
+### 【判定ルール】
+{adjustment_rule}
+特にリスクが高い時期や社会的情勢に警戒が必要な場合は「購入控えめ（将来性があり、直近業績好調の割安株のみを狙うなど）」といった具体的かつ防衛的な選別方針を提示してください。
+
+以下のJSON形式のみで出力してください（Markdownコードブロック不要）：
+{{
+  "social_risk_summary": "現在の社会的情勢・マクロ環境リスクや注目材料の要約（60〜90文字）",
+  "ai_adjustment": 0,
+  "adjusted_stance": "積極買い / 厳選押し目 / 購入控えめ・厳選のみ 等（15文字以内）",
+  "target_stock_criteria": "この時期に狙うべき具体的な銘柄条件（例：将来性があり直近業績好調の割安株のみを狙う 等、60〜90文字）",
+  "commentary": "個人投資家向けの今月の立ち回りワンポイント解説（150〜200文字）"
+}}"""
 
         payload = {
             "contents": [{"parts": [{"text": user_content}]}],
             "systemInstruction": {"parts": [{"text": system_instruction}]},
             "generationConfig": {
                 "temperature": 0.3,
-                "maxOutputTokens": 300
+                "maxOutputTokens": 1024
             }
         }
 
@@ -1370,12 +1433,44 @@ fit_levelの基準:
             return api_res
 
         try:
-            commentary = api_res.get("raw_text", "").strip()
+            raw_text = api_res.get("raw_text", "").strip()
             diagnosed_at_str = time.strftime("%H:%M", time.localtime(now))
+
+            # 安全なJSONパース（Markdownコードブロック除去＋{...}抽出、失敗時は従来テキストフォールバック）
+            parsed_data = None
+            try:
+                cleaned = re.sub(r"```(?:json)?\s*([\s\S]*?)\s*```", r"\1", raw_text).strip()
+                json_match = re.search(r"\{[\s\S]*\}", cleaned)
+                if json_match:
+                    parsed_data = json.loads(json_match.group(0))
+            except Exception:
+                parsed_data = None
+
+            if isinstance(parsed_data, dict) and "commentary" in parsed_data:
+                commentary = str(parsed_data.get("commentary", "")).strip() or raw_text
+                social_risk_summary = str(parsed_data.get("social_risk_summary", "")).strip()
+                adjusted_stance = str(parsed_data.get("adjusted_stance", "")).strip()
+                target_stock_criteria = str(parsed_data.get("target_stock_criteria", "")).strip()
+                try:
+                    raw_adj = int(round(float(parsed_data.get("ai_adjustment", 0))))
+                except (ValueError, TypeError):
+                    raw_adj = 0
+                ai_adjustment = max(-25, min(15, raw_adj))
+            else:
+                commentary = raw_text
+                social_risk_summary = ""
+                adjusted_stance = ""
+                target_stock_criteria = ""
+                ai_adjustment = 0
+
             result = {
                 "error": False,
                 "month": month,
                 "commentary": commentary,
+                "social_risk_summary": social_risk_summary,
+                "ai_adjustment": ai_adjustment,
+                "adjusted_stance": adjusted_stance,
+                "target_stock_criteria": target_stock_criteria,
                 "is_cached": False,
                 "diagnosed_at": diagnosed_at_str,
                 "model_used": api_res.get("model_used", selected_model)

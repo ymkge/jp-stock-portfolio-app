@@ -838,6 +838,55 @@ def test_diagnose_anomaly_social_context_json_issue395(policy_manager):
         assert res_fb["ai_adjustment"] == 0
         assert res_fb["social_risk_summary"] == ""
         assert res_fb["target_stock_criteria"] == ""
+        assert res_fb["target_metrics"] == []
+
+
+def test_diagnose_anomaly_target_metrics_sanitize_issue397(policy_manager):
+    """Issue #397: diagnose_anomaly の target_metrics パース・件数/文字数制限・不正型除外検証"""
+    policy_manager.save_config(api_key="test_api_key_dummy_397")
+    service = LLMDiagnosisService(policy_manager=policy_manager)
+    anomaly_info = {"title": "12月", "summary": "年末高", "risk_level": "low", "reasons": [], "actions": ""}
+
+    # 1. 不正型混入・24文字超長文・5件以上の配列が正しくサニタイズされること
+    mock_json = """{
+        "social_risk_summary": "安定推移",
+        "ai_adjustment": 5,
+        "adjusted_stance": "積極買い",
+        "target_stock_criteria": "割安な高収益株を狙う。",
+        "target_metrics": [
+            true,
+            {"bad": "dict"},
+            "  PER 15倍以下  ",
+            "123456789012345678901234567890",
+            "ROE 10%以上",
+            "利回り 3.5%以上",
+            "5件目は切り捨てられる"
+        ],
+        "commentary": "解説"
+    }"""
+    mock_res = MagicMock()
+    mock_res.status_code = 200
+    mock_res.json.return_value = {"candidates": [{"content": {"parts": [{"text": mock_json}]}}]}
+
+    with patch("requests.post", return_value=mock_res):
+        res = service.diagnose_anomaly(month=12, anomaly_info=anomaly_info, force=True)
+        assert res["error"] is False
+        metrics = res["target_metrics"]
+        assert len(metrics) == 4
+        assert metrics[0] == "PER 15倍以下"
+        assert len(metrics[1]) == 24
+        assert metrics[2] == "ROE 10%以上"
+        assert metrics[3] == "利回り 3.5%以上"
+
+    # 2. target_metrics が文字列（非配列）の場合に空配列へフォールバックすること
+    mock_json_str = """{"commentary": "解説", "target_metrics": "PER 15倍以下"}"""
+    mock_res_str = MagicMock()
+    mock_res_str.status_code = 200
+    mock_res_str.json.return_value = {"candidates": [{"content": {"parts": [{"text": mock_json_str}]}}]}
+
+    with patch("requests.post", return_value=mock_res_str):
+        res_str = service.diagnose_anomaly(month=12, anomaly_info=anomaly_info, force=True)
+        assert res_str["target_metrics"] == []
 
 
 def test_diagnose_industry_daily_changes_no_api_key(tmp_path):

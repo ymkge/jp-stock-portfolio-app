@@ -8169,3 +8169,44 @@ body.dark-mode .anomaly-cal-rec-badge.cal-rec-low {
 body.dark-mode .anomaly-factor-chip.chip-base {
     color: #a5b4fc;
 }
+
+/* 投資アノマリー 定量指標目安ピル (#397) */
+.anomaly-metrics-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
+
+.anomaly-metrics-label {
+    font-size: 0.76rem;
+    font-weight: 700;
+    color: var(--text-color, #475569);
+    opacity: 0.85;
+}
+
+.anomaly-metric-pill {
+    display: inline-block;
+    font-size: 0.75rem;
+    font-weight: 700;
+    padding: 2px 9px;
+    border-radius: 9999px;
+    background: rgba(15, 23, 42, 0.06);
+    color: #1e293b;
+    border: 1px solid rgba(15, 23, 42, 0.14);
+    white-space: nowrap;
+}
+
+[data-theme="dark"] .anomaly-metrics-label,
+body.dark-mode .anomaly-metrics-label,
+.dark-mode .anomaly-metrics-label {
+    color: #cbd5e1;
+}
+
+[data-theme="dark"] .anomaly-metric-pill,
+body.dark-mode .anomaly-metric-pill,
+.dark-mode .anomaly-metric-pill {
+    background: rgba(255, 255, 255, 0.1);
+    color: #f8fafc;
+    border-color: rgba(255, 255, 255, 0.22);
+}

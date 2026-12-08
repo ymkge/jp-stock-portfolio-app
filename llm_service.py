@@ -1415,7 +1415,8 @@ fit_levelの基準:
   "social_risk_summary": "現在の社会的情勢・マクロ環境リスクや注目材料の要約（60〜90文字）",
   "ai_adjustment": 0,
   "adjusted_stance": "積極買い / 厳選押し目 / 購入控えめ・厳選のみ 等（15文字以内）",
-  "target_stock_criteria": "この時期に狙うべき具体的な銘柄条件（例：将来性があり直近業績好調の割安株のみを狙う 等、60〜90文字）",
+  "target_stock_criteria": "この時期に狙うべき銘柄方針の簡潔な1文（数値はtarget_metricsへ分離し、40〜60文字程度）",
+  "target_metrics": ["PER 15倍以下", "PBR 1.2倍以下", "ROE 10%以上", "利回り 3.0%以上"],
   "commentary": "個人投資家向けの今月の立ち回りワンポイント解説（150〜200文字）"
 }}"""
 
@@ -1456,12 +1457,24 @@ fit_levelの基準:
                 except (ValueError, TypeError):
                     raw_adj = 0
                 ai_adjustment = max(-25, min(15, raw_adj))
+
+                raw_metrics = parsed_data.get("target_metrics", [])
+                target_metrics: List[str] = []
+                if isinstance(raw_metrics, list):
+                    for m in raw_metrics:
+                        if isinstance(m, (str, int, float)) and not isinstance(m, bool):
+                            s = str(m).strip()
+                            if s:
+                                target_metrics.append(s[:24])
+                        if len(target_metrics) >= 4:
+                            break
             else:
                 commentary = raw_text
                 social_risk_summary = ""
                 adjusted_stance = ""
                 target_stock_criteria = ""
                 ai_adjustment = 0
+                target_metrics = []
 
             result = {
                 "error": False,
@@ -1471,6 +1484,7 @@ fit_levelの基準:
                 "ai_adjustment": ai_adjustment,
                 "adjusted_stance": adjusted_stance,
                 "target_stock_criteria": target_stock_criteria,
+                "target_metrics": target_metrics,
                 "is_cached": False,
                 "diagnosed_at": diagnosed_at_str,
                 "model_used": api_res.get("model_used", selected_model)

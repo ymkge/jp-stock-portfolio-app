@@ -203,6 +203,7 @@ function renderCurrentMonthTab(container) {
         score: item.base_buy_score || 50,
         is_realtime_adjusted: false,
         target_criteria: item.target_criteria || '',
+        target_metrics: item.target_metrics || [],
         factors: []
     };
 
@@ -216,6 +217,13 @@ function renderCurrentMonthTab(container) {
     const displayCriteria = (cached && cached.target_stock_criteria)
         ? cached.target_stock_criteria
         : (buyRec.target_criteria || item.target_criteria || '業績好調かつ割安な銘柄を厳選して検討してください。');
+
+    const rawTargetMetrics = (cached && Array.isArray(cached.target_metrics) && cached.target_metrics.length > 0)
+        ? cached.target_metrics
+        : (Array.isArray(buyRec.target_metrics) ? buyRec.target_metrics : []);
+    const metricsPillsHtml = rawTargetMetrics.length > 0
+        ? `<div class="anomaly-metrics-row mt-2"><span class="anomaly-metrics-label">📌 目安:</span>${rawTargetMetrics.map(m => `<span class="anomaly-metric-pill">${escapeAnomalyHtml(m)}</span>`).join('')}</div>`
+        : '';
 
     // 算出内訳チップ
     const factorChips = (buyRec.factors || []).map(f => {
@@ -293,6 +301,7 @@ function renderCurrentMonthTab(container) {
             <div class="${criteriaBoxClass} mt-3">
                 <div class="anomaly-criteria-title">🎯 この時期の銘柄選別方針</div>
                 <div class="anomaly-criteria-text">${escapeAnomalyHtml(displayCriteria)}</div>
+                ${metricsPillsHtml}
             </div>
         </div>
 
@@ -457,6 +466,7 @@ async function fetchAnomalyAiDiagnosis(monthNum, force = true) {
             ai_adjustment: typeof result.ai_adjustment === 'number' ? result.ai_adjustment : 0,
             adjusted_stance: result.adjusted_stance || '',
             target_stock_criteria: result.target_stock_criteria || '',
+            target_metrics: Array.isArray(result.target_metrics) ? result.target_metrics : [],
             diagnosed_at: result.diagnosed_at || '',
             is_cached: result.is_cached || false
         };

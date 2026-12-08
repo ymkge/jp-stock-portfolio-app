@@ -3417,25 +3417,28 @@ def _load_anomaly_rules_data() -> Dict[str, Any]:
     return {}
 
 
-def _resolve_anomaly_stance(score: int) -> Dict[str, str]:
-    """購入おすすめ率 (0-100) に応じた投資スタンス・ラベル・方針を返却する (#395)"""
+def _resolve_anomaly_stance(score: int) -> Dict[str, Any]:
+    """購入おすすめ率 (0-100) に応じた投資スタンス・ラベル・方針・定量目安を返却する (#395, #397)"""
     if score >= 70:
         return {
             "stance": "active_buy",
             "stance_label": "🟢 積極買い・好機",
-            "default_criteria": "市場の追い風が期待できる時期。成長株・主力株・高配当株まで幅広い新規投資が有効。"
+            "default_criteria": "市場の追い風が期待できる時期。成長株・主力株・高配当株まで幅広い新規投資が有効。",
+            "default_metrics": ["PER 20倍以下", "ROE 10%以上", "利回り 3.0%以上"]
         }
     elif score >= 45:
         return {
             "stance": "selective_dip",
             "stance_label": "🟡 厳選・押し目買い",
-            "default_criteria": "方向感が交錯しやすい時期。業績裏付けのある好決算銘柄や高配当株の押し目のみを厳選狙い。"
+            "default_criteria": "方向感が交錯しやすい時期。業績裏付けのある好決算銘柄や高配当株の押し目のみを厳選狙い。",
+            "default_metrics": ["PER 15倍以下", "PBR 1.2倍以下", "ROE 10%以上"]
         }
     else:
         return {
             "stance": "cautious_defense",
             "stance_label": "🔴 購入控えめ・厳選ディフェンス",
-            "default_criteria": "警戒度が高い時期。新規買いは控えめとし、将来性あり×直近業績好調の割安株のみを厳選（キャッシュ厚め維持）。"
+            "default_criteria": "警戒度が高い時期。新規買いは控えめとし、将来性あり×直近業績好調の割安株のみを厳選（キャッシュ厚め維持）。",
+            "default_metrics": ["PER 12倍以下", "PBR 1.0倍以下", "ROE 10%以上", "利回り 3.5%以上"]
         }
 
 
@@ -3565,16 +3568,29 @@ def _calculate_anomaly_buy_recommendation(
                     })
 
     final_score = int(round(max(10.0, min(95.0, score))))
+    base_stance = _resolve_anomaly_stance(base_score)["stance"]
     stance_info = _resolve_anomaly_stance(final_score)
-    target_criteria = str(month_info.get("target_criteria") or stance_info["default_criteria"])
+    final_stance = stance_info["stance"]
+
+    raw_metrics = month_info.get("target_metrics")
+    month_metrics = [str(m).strip() for m in raw_metrics if str(m).strip()] if isinstance(raw_metrics, list) else []
+
+    if is_current_month and final_stance == "cautious_defense" and base_stance != "cautious_defense":
+        # リアルタイム悪化でディフェンスへ転落した場合は方針文と指標の両方を厳格基準へ統一 (#397)
+        target_criteria = stance_info["default_criteria"]
+        target_metrics = list(stance_info["default_metrics"])
+    else:
+        target_criteria = str(month_info.get("target_criteria") or stance_info["default_criteria"])
+        target_metrics = month_metrics if month_metrics else list(stance_info["default_metrics"])
 
     return {
         "base_score": base_score,
         "score": final_score,
         "is_realtime_adjusted": is_current_month,
-        "stance": stance_info["stance"],
+        "stance": final_stance,
         "stance_label": stance_info["stance_label"],
         "target_criteria": target_criteria,
+        "target_metrics": target_metrics,
         "factors": factors
     }
 

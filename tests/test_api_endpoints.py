@@ -2378,6 +2378,45 @@ def test_anomaly_ai_diagnosis_with_social_context_issue395():
         assert other_kwargs["market_context"] is None
 
 
+def test_anomaly_target_metrics_issue397():
+    """Issue #397: 定量指標目安(target_metrics)の返却・悪化時ディフェンス切替・欠落フォールバック検証"""
+    from datetime import datetime, timezone, timedelta
+    jst = timezone(timedelta(hours=9))
+
+    # 1. 全12ヶ月に target_metrics が含まれ、5月・8月がディフェンス基準であること
+    mock_now_apr = datetime(2026, 4, 15, 10, 0, tzinfo=jst)
+    with patch("history_manager.get_now_jst", return_value=mock_now_apr), \
+         patch("history_manager.get_historical_data_for_analysis", return_value=[]):
+        res = client.get("/api/anomalies")
+        assert res.status_code == 200
+        monthly = res.json()["monthly_anomalies"]
+        for m in range(1, 13):
+            metrics = monthly[str(m)]["buy_recommendation"]["target_metrics"]
+            assert isinstance(metrics, list) and 3 <= len(metrics) <= 4
+            assert all(isinstance(x, str) and len(x) > 0 for x in metrics)
+        assert "PER 12倍以下" in monthly["5"]["buy_recommendation"]["target_metrics"]
+        assert "PBR 1.0倍以下" in monthly["8"]["buy_recommendation"]["target_metrics"]
+
+    # 2. 当月(7月: base=50, selective_dip)が急落(-10) + MA75下回り(-5)で 35% (cautious_defense) へ格下げ時
+    # target_metrics と target_criteria の両方が厳格なディフェンス基準へ統一されること
+    mock_now_jul = datetime(2026, 7, 15, 10, 0, tzinfo=jst)
+    mock_hist_drop = [{"closePrice": 38000.0}] + [{"closePrice": 40000.0} for _ in range(79)]
+    with patch("history_manager.get_now_jst", return_value=mock_now_jul), \
+         patch("history_manager.get_historical_data_for_analysis", return_value=mock_hist_drop):
+        res_jul = client.get("/api/anomalies")
+        assert res_jul.status_code == 200
+        jul_rec = res_jul.json()["monthly_anomalies"]["7"]["buy_recommendation"]
+        assert jul_rec["score"] == 35
+        assert jul_rec["stance"] == "cautious_defense"
+        assert "PER 12倍以下" in jul_rec["target_metrics"]
+        assert "新規買いは控えめ" in jul_rec["target_criteria"]
+
+    # 3. target_metrics が JSON から欠落している場合の default_metrics フォールバック
+    from app import _calculate_anomaly_buy_recommendation
+    rec_fb = _calculate_anomaly_buy_recommendation({"base_buy_score": 80}, is_current_month=False)
+    assert rec_fb["target_metrics"] == ["PER 20倍以下", "ROE 10%以上", "利回り 3.0%以上"]
+
+
 
 
 

@@ -1655,9 +1655,9 @@ def test_pipe_format_assets_conversion():
     ]
 
     pipe_text = llm_service_instance._format_assets_to_pipe_lines(sample_assets)
-    assert "コード|銘柄名|業種|現在株価|PER|PBR|ROE|利回り|配当性向|DOE|増配年|配当比|保有株|スコア|シグナル" in pipe_text
-    assert "7203|トヨタ自動車|輸送用機器|2650円|PER:10.2|PBR:1.1|ROE:12.5%|利回り:3.2%|性向:35.0%|DOE:3.8%|増配:4年|配当比:5.5%|保有:20株|Score:4|🔥チャンス" in pipe_text
-    assert "9432|NTT|情報・通信業|150円|PER:11.5|PBR:1.3|ROE:14.0%|利回り:3.5%|性向:40.0%|DOE:-|増配:12年|配当比:0%(新規)|保有:0株|Score:5|💎ダイヤモンド" in pipe_text
+    assert "コード|銘柄名|業種|現在株価|PER|PBR|ROE|利回り|配当性向|DOE|増配年|配当比|資産比|保有株|スコア|シグナル" in pipe_text
+    assert "7203|トヨタ自動車|輸送用機器|2650円|PER:10.2|PBR:1.1|ROE:12.5%|利回り:3.2%|性向:35.0%|DOE:3.8%|増配:4年|配当比:5.5%|資産比:0%|保有:20株|Score:4|🔥チャンス" in pipe_text
+    assert "9432|NTT|情報・通信業|150円|PER:11.5|PBR:1.3|ROE:14.0%|利回り:3.5%|性向:40.0%|DOE:-|増配:12年|配当比:0%(新規)|資産比:0%|保有:0株|Score:5|💎ダイヤモンド" in pipe_text
 
 
 @patch("portfolio_manager.save_portfolio")
@@ -2415,6 +2415,125 @@ def test_anomaly_target_metrics_issue397():
     from app import _calculate_anomaly_buy_recommendation
     rec_fb = _calculate_anomaly_buy_recommendation({"base_buy_score": 80}, is_current_month=False)
     assert rec_fb["target_metrics"] == ["PER 20倍以下", "ROE 10%以上", "利回り 3.0%以上"]
+
+
+def test_diagnose_stock_concentration_flag_issue399():
+    """Issue #399: POST /api/llm/diagnose における保有比率上限超過フラグ・複数口座合算・米国株円換算・ゼロ除算耐性検証"""
+    mock_jp_stock = {"code": "8306", "name": "三菱UFJ", "asset_type": "jp_stock", "price": "2000", "currency": "JPY"}
+    mock_pf_jp = [
+        {
+            "code": "8306",
+            "asset_type": "jp_stock",
+            "holdings": [
+                {"account_type": "特定", "quantity": 100, "purchase_price": 1500},
+                {"account_type": "新NISA", "quantity": 100, "purchase_price": 1600},
+            ]  # 合計200株 * 2000円 = 40万円
+        }
+    ]
+    # 総資産 1,000万円 → 40万円 / 1,000万円 = 4.0% (> 3.0% 上限超過)
+    mock_summary = {"total_market_value": 10_000_000}
+
+    with patch("app.fetch_asset_data_smart_cached", return_value=(mock_jp_stock, True)), \
+         patch("app._enrich_stock_data", return_value=([mock_jp_stock], {})), \
+         patch("history_manager.get_summary_before", return_value=mock_summary), \
+         patch("portfolio_manager.load_portfolio", return_value=mock_pf_jp), \
+         patch("app.policy_manager_instance.get_max_stock_allocation_pct", return_value=3.0), \
+         patch("app.llm_service_instance.diagnose_stock") as mock_diag:
+        mock_diag.return_value = {"error": False, "fit_level": "fit", "summary": "OK"}
+
+        res = client.post("/api/llm/diagnose", json={"code": "8306", "asset_type": "jp_stock", "force": True})
+        assert res.status_code == 200
+        data = res.json()
+        flag = data["concentration_flag"]
+        assert flag["is_over_limit"] is True
+        assert flag["current_ratio_pct"] == 4.0
+        assert flag["max_ratio_pct"] == 3.0
+        assert flag["holding_market_value"] == 400000
+        assert "買いすぎ注意" in flag["warning_message"]
+
+    # 2. total_market_value が 0 / 空 の場合、ダミー値で誤超過判定しないこと
+    with patch("app.fetch_asset_data_smart_cached", return_value=(mock_jp_stock, True)), \
+         patch("app._enrich_stock_data", return_value=([mock_jp_stock], {})), \
+         patch("history_manager.get_summary_before", return_value=None), \
+         patch("portfolio_manager.load_portfolio", return_value=mock_pf_jp), \
+         patch("app.policy_manager_instance.get_max_stock_allocation_pct", return_value=3.0), \
+         patch("app.llm_service_instance.diagnose_stock") as mock_diag:
+        mock_diag.return_value = {"error": False, "fit_level": "fit", "summary": "OK"}
+        res_empty = client.post("/api/llm/diagnose", json={"code": "8306", "asset_type": "jp_stock"})
+        assert res_empty.status_code == 200
+        assert res_empty.json()["concentration_flag"]["is_over_limit"] is False
+
+    # 3. 米国株: 150円/$ で円換算し、10株 * 300$ * 150 = 45万円 / 1,000万円 = 4.5% > 3.0%
+    mock_us_stock = {"code": "AAPL", "name": "Apple", "asset_type": "us_stock", "price": "300"}
+    mock_pf_us = [{"code": "AAPL", "asset_type": "us_stock", "holdings": [{"account_type": "特定", "quantity": 10, "purchase_price": 200}]}]
+    with patch("app.fetch_asset_data_smart_cached", return_value=(mock_us_stock, True)), \
+         patch("app._enrich_stock_data", return_value=([mock_us_stock], {})), \
+         patch("history_manager.get_summary_before", return_value=mock_summary), \
+         patch("portfolio_manager.load_portfolio", return_value=mock_pf_us), \
+         patch("scraper.get_exchange_rate", return_value=150.0), \
+         patch("app.policy_manager_instance.get_max_stock_allocation_pct", return_value=3.0), \
+         patch("app.llm_service_instance.diagnose_stock") as mock_diag:
+        mock_diag.return_value = {"error": False, "fit_level": "fit", "summary": "OK"}
+        res_us = client.post("/api/llm/diagnose", json={"code": "AAPL", "asset_type": "us_stock"})
+        assert res_us.status_code == 200
+        us_flag = res_us.json()["concentration_flag"]
+        assert us_flag["is_over_limit"] is True
+        assert us_flag["current_ratio_pct"] == 4.5
+
+
+def test_filtered_recommendations_concentration_flag_issue399():
+    """Issue #399: POST /api/ai-diagnosis/filtered-recommendations における総資産比率・超過フラグ付与とソート抑制検証"""
+    # 銘柄A(8306): 50万円 (50% > 3% 上限超過), 銘柄B(9432): 1万円 (1% 正常), 銘柄C(8058): 49万円 (49% > 3% 上限超過) -> 計100万円
+    mock_all_data = [
+        {
+            "code": "8306", "name": "三菱UFJ", "asset_type": "jp_stock", "price": "2500", "currency": "JPY",
+            "dividend_yield": "4.0", "doe": "4.0", "pbr": "1.0", "annual_dividend": "100", "score": 12,
+            "holdings": [{"account_type": "特定", "quantity": 200, "purchase_price": 1500}]
+        },
+        {
+            "code": "9432", "name": "NTT", "asset_type": "jp_stock", "price": "100", "currency": "JPY",
+            "dividend_yield": "3.8", "doe": "4.0", "pbr": "1.1", "annual_dividend": "5", "score": 10,
+            "holdings": [{"account_type": "新NISA", "quantity": 100, "purchase_price": 150}]
+        },
+        {
+            "code": "8058", "name": "三菱商事", "asset_type": "jp_stock", "price": "2450", "currency": "JPY",
+            "dividend_yield": "3.7", "doe": "4.0", "pbr": "1.2", "annual_dividend": "90", "score": 11,
+            "holdings": [{"account_type": "特定", "quantity": 200, "purchase_price": 2000}]
+        }
+    ]
+
+    with patch("app._get_processed_asset_data", return_value=(mock_all_data, {})), \
+         patch("scraper.get_exchange_rate_detail", return_value={"rate": 150.0}), \
+         patch("app.policy_manager_instance.get_max_stock_allocation_pct", return_value=3.0), \
+         patch("app.llm_service_instance.diagnose_filtered_recommendations") as mock_rec:
+        mock_rec.return_value = {
+            "error": False,
+            "recommendations": [
+                {"rank": 1, "code": "9432", "name": "NTT"},
+                {"rank": 2, "code": "8306", "name": "三菱UFJ"}
+            ],
+            "overall_summary": "テスト総評"
+        }
+
+        res = client.post(
+            "/api/ai-diagnosis/filtered-recommendations",
+            json={"filtered_codes": ["8306", "9432", "8058"], "force": True}
+        )
+        assert res.status_code == 200
+        data = res.json()
+
+        # 事前ソートで超過していない 9432 が 8306 より前に並んでいること
+        passed_assets = mock_rec.call_args.kwargs["filtered_assets"]
+        assert passed_assets[0]["code"] == "9432"
+        assert passed_assets[0]["is_over_limit"] is False
+        assert mock_rec.call_args.kwargs["max_stock_allocation_pct"] == 3.0
+
+        # レスポンスの各推薦銘柄に concentration_flag がマージされていること
+        recs = data["recommendations"]
+        assert recs[0]["concentration_flag"]["is_over_limit"] is False
+        assert recs[1]["concentration_flag"]["is_over_limit"] is True
+        assert recs[1]["concentration_flag"]["current_ratio_pct"] == 50.0
+
 
 
 

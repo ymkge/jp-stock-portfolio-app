@@ -8210,3 +8210,51 @@ body.dark-mode .anomaly-metric-pill,
     color: #f8fafc;
     border-color: rgba(255, 255, 255, 0.22);
 }
+
+/* 集中投資上限超過アラート・警告バッジ (#399) */
+.concentration-alert-banner {
+    margin: 10px 0 4px 0;
+    padding: 10px 14px;
+    border-radius: 8px;
+    background: rgba(239, 68, 68, 0.12);
+    border: 1px solid rgba(239, 68, 68, 0.4);
+    border-left: 4px solid #ef4444;
+    color: #991b1b;
+    font-size: 0.86rem;
+    line-height: 1.45;
+}
+
+.concentration-ratio-ok {
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: #0f766e;
+}
+
+.rec-mini-badge.badge-concentration-over {
+    background: rgba(239, 68, 68, 0.14);
+    color: #b91c1c;
+    border: 1px solid rgba(239, 68, 68, 0.45);
+    font-weight: 700;
+}
+
+[data-theme="dark"] .concentration-alert-banner,
+body.dark-mode .concentration-alert-banner,
+.dark-mode .concentration-alert-banner {
+    background: rgba(239, 68, 68, 0.18);
+    border-color: rgba(248, 113, 113, 0.45);
+    color: #fecaca;
+}
+
+[data-theme="dark"] .concentration-ratio-ok,
+body.dark-mode .concentration-ratio-ok,
+.dark-mode .concentration-ratio-ok {
+    color: #5eead4;
+}
+
+[data-theme="dark"] .rec-mini-badge.badge-concentration-over,
+body.dark-mode .rec-mini-badge.badge-concentration-over,
+.dark-mode .rec-mini-badge.badge-concentration-over {
+    background: rgba(239, 68, 68, 0.22);
+    color: #fca5a5;
+    border-color: rgba(248, 113, 113, 0.5);
+}

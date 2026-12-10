@@ -98,3 +98,31 @@ def test_get_selected_model(policy_manager):
         json.dump({"selected_model": "invalid-hacked-model"}, f)
     assert policy_manager.get_selected_model() == "gemini-flash-latest"
 
+
+
+def test_max_stock_allocation_pct_validation_issue399(tmp_path):
+    """Issue #399: 1銘柄総資産上限比率のデフォルト・クランプ(0.5〜5.0)・異常値ガード検証"""
+    import math
+    test_file = os.path.join(str(tmp_path), "policy_399.json")
+    pm = InvestmentPolicyManager(filepath=test_file)
+
+    assert pm.get_max_stock_allocation_pct() == 3.0
+    assert pm.get_masked_config()["max_stock_allocation_pct"] == 3.0
+
+    # 範囲クランプ: 0.1 -> 0.5, 10.0 -> 5.0
+    pm.save_config(max_stock_allocation_pct=0.1)
+    assert pm.get_max_stock_allocation_pct() == 0.5
+
+    pm.save_config(max_stock_allocation_pct=10.0)
+    assert pm.get_max_stock_allocation_pct() == 5.0
+
+    # NaN / Inf / bool は現在値(5.0)を維持しクラッシュしないこと
+    pm.save_config(max_stock_allocation_pct=float("nan"))
+    assert pm.get_max_stock_allocation_pct() == 5.0
+    pm.save_config(max_stock_allocation_pct=True)  # type: ignore
+    assert pm.get_max_stock_allocation_pct() == 5.0
+
+    # 正常値保存
+    pm.save_config(max_stock_allocation_pct=2.5)
+    assert pm.get_max_stock_allocation_pct() == 2.5
+    assert math.isfinite(pm.get_max_stock_allocation_pct())

@@ -45,7 +45,8 @@ class LLMDiagnosisService:
         stock_data: Dict[str, Any], 
         portfolio_summary: Optional[Dict[str, Any]] = None,
         force: bool = False,
-        ttl_seconds: int = DEFAULT_TTL_SECONDS
+        ttl_seconds: int = DEFAULT_TTL_SECONDS,
+        concentration_flag: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """
         銘柄データおよびポートフォリオサマリーと投資方針プロンプトに基づき、
@@ -71,6 +72,8 @@ class LLMDiagnosisService:
 
         policy_prompt = config.get("policy_prompt", "")
         prompt_hash = self._get_prompt_hash(policy_prompt)
+        cur_over = bool(concentration_flag.get("is_over_limit")) if isinstance(concentration_flag, dict) else False
+        cur_max_pct = concentration_flag.get("max_ratio_pct") if isinstance(concentration_flag, dict) else None
         now = time.time()
 
         # --- 1. キャッシュチェック (force=False かつ 有効な場合) ---
@@ -81,22 +84,37 @@ class LLMDiagnosisService:
                     is_expired = (now - cached_entry["timestamp"]) > ttl_seconds
                     same_model = (cached_entry["model"] == selected_model)
                     same_hash = (cached_entry["prompt_hash"] == prompt_hash)
+                    same_conc = (
+                        cached_entry.get("is_over_limit") == cur_over
+                        and cached_entry.get("max_ratio_pct") == cur_max_pct
+                    )
 
-                    if not is_expired and same_model and same_hash:
+                    if not is_expired and same_model and same_hash and same_conc:
                         res = dict(cached_entry["result"])
                         res["is_cached"] = True
                         res["diagnosed_at"] = cached_entry["diagnosed_at_str"]
+                        if concentration_flag is not None:
+                            res["concentration_flag"] = concentration_flag
                         cached_entry["last_accessed"] = now
                         return res
 
         # --- 2. API呼び出し実行 ---
-        result = self._execute_gemini_request(stock_data, portfolio_summary, selected_model, policy_prompt, api_key)
+        result = self._execute_gemini_request(
+            stock_data,
+            portfolio_summary,
+            selected_model,
+            policy_prompt,
+            api_key,
+            concentration_flag=concentration_flag
+        )
 
         # --- 3. キャッシュ保存（エラー結果は絶対にキャッシュしない） ---
         if cache_key and not result.get("error"):
             diagnosed_at_str = time.strftime("%H:%M", time.localtime(now))
             result["is_cached"] = False
             result["diagnosed_at"] = diagnosed_at_str
+            if concentration_flag is not None:
+                result["concentration_flag"] = concentration_flag
 
             with self._lock:
                 # MAX_CACHE_SIZE 超過時は LRU 破棄 (アクセス日時が最も古い項目を削除)
@@ -109,6 +127,8 @@ class LLMDiagnosisService:
                     "last_accessed": now,
                     "model": selected_model,
                     "prompt_hash": prompt_hash,
+                    "is_over_limit": cur_over,
+                    "max_ratio_pct": cur_max_pct,
                     "diagnosed_at_str": diagnosed_at_str,
                     "result": dict(result)
                 }
@@ -303,9 +323,10 @@ class LLMDiagnosisService:
         portfolio_summary: Optional[Dict[str, Any]], 
         selected_model: str, 
         policy_prompt: str,
-        api_key: str
+        api_key: str,
+        concentration_flag: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
-        prompt_text = self._build_prompt(stock_data, portfolio_summary, policy_prompt)
+        prompt_text = self._build_prompt(stock_data, portfolio_summary, policy_prompt, concentration_flag=concentration_flag)
 
         payload = {
             "contents": [
@@ -633,7 +654,13 @@ class LLMDiagnosisService:
 
         return f"現在値水準: 約{int(round(price_num)):,}円で打診買い"
 
-    def _build_prompt(self, stock_data: Dict[str, Any], portfolio_summary: Optional[Dict[str, Any]], policy_prompt: str) -> str:
+    def _build_prompt(
+        self,
+        stock_data: Dict[str, Any],
+        portfolio_summary: Optional[Dict[str, Any]],
+        policy_prompt: str,
+        concentration_flag: Optional[Dict[str, Any]] = None
+    ) -> str:
         code = stock_data.get("code", "")
         name = stock_data.get("name", "")
         price = stock_data.get("price", "N/A")
@@ -760,6 +787,20 @@ class LLMDiagnosisService:
         # 案件 #304: 100銘柄分散投資ポリシーに基づく購入上限目安指標を算出
         cap_metrics = self._calculate_portfolio_cap_metrics(portfolio_summary, price_num)
 
+        # 案件 #399: 保有比率上限超過アラート文言の構築
+        concentration_text = ""
+        if isinstance(concentration_flag, dict) and concentration_flag.get("total_assets", 0) > 0:
+            cur_pct = concentration_flag.get("current_ratio_pct", 0.0)
+            max_pct = concentration_flag.get("max_ratio_pct", 3.0)
+            mv_val = concentration_flag.get("holding_market_value", 0)
+            if concentration_flag.get("is_over_limit"):
+                concentration_text = (
+                    f"\n- 🚨【集中投資アラート（買いすぎ警戒）】: 本銘柄の現在保有比率は総資産の {cur_pct:.1f}%（約{mv_val:,}円）であり、"
+                    f"設定上限（{max_pct:.1f}%）を超過しています。これ以上の新規買い増しは非推奨（買いすぎ注意）として評価・言及してください。"
+                )
+            elif mv_val > 0:
+                concentration_text = f"\n- 現在の保有比率: 総資産の {cur_pct:.1f}%（設定上限: {max_pct:.1f}% 以内）"
+
         prompt = f"""{policy_prompt}
 
 ---
@@ -785,7 +826,7 @@ class LLMDiagnosisService:
 - 下値参考指標 (定量的安全網データ):
 {downside_metrics['summary_text']}
 - 100銘柄分散投資ポリシーに基づく購入上限参考指標:
-{cap_metrics['summary_text']}
+{cap_metrics['summary_text']}{concentration_text}
 
 ---
 
@@ -1514,7 +1555,7 @@ fit_levelの基準:
         #316: 個別銘柄診断基準に対応するため、DOE、連続増配年数、ポートフォリオ配当比率、保有株数を追加。
         """
         lines = []
-        lines.append("コード|銘柄名|業種|現在株価|PER|PBR|ROE|利回り|配当性向|DOE|増配年|配当比|保有株|スコア|シグナル")
+        lines.append("コード|銘柄名|業種|現在株価|PER|PBR|ROE|利回り|配当性向|DOE|増配年|配当比|資産比|保有株|スコア|シグナル")
         for a in assets:
             code = a.get("code", "")
             name = a.get("name", "")
@@ -1535,12 +1576,19 @@ fit_levelの基準:
 
             div_contrib = a.get('dividend_contribution', 0.0) or 0.0
             qty = a.get('holding_quantity', 0) or 0
+            weight_pct = a.get('portfolio_weight_pct', 0.0) or 0.0
+            is_over_limit = bool(a.get('is_over_limit', False))
             if qty > 0 and div_contrib > 0:
                 div_contrib_str = f"配当比:{div_contrib:.1f}%"
                 qty_str = f"保有:{int(qty)}株"
             else:
                 div_contrib_str = "配当比:0%(新規)"
                 qty_str = "保有:0株"
+
+            if weight_pct > 0:
+                weight_str = f"資産比:{weight_pct:.1f}%[上限超過⚠️]" if is_over_limit else f"資産比:{weight_pct:.1f}%"
+            else:
+                weight_str = "資産比:0%"
 
             score = f"Score:{a.get('score', 0)}"
 
@@ -1559,7 +1607,7 @@ fit_levelの基準:
             # 下値メド・仕込み目安（利回り帯別動的算出・現在値上限クランプ、Issue #382）
             down_str = f"仕込:{self._calculate_target_buy_price_hint(a)}"
 
-            line = f"{code}|{name}|{ind}|{price}|{per}|{pbr}|{roe}|{div}|{payout}|{doe}|{consec_str}|{div_contrib_str}|{qty_str}|{score}|{sig_label}|{down_str}"
+            line = f"{code}|{name}|{ind}|{price}|{per}|{pbr}|{roe}|{div}|{payout}|{doe}|{consec_str}|{div_contrib_str}|{weight_str}|{qty_str}|{score}|{sig_label}|{down_str}"
             lines.append(line)
         return "\n".join(lines)
 
@@ -1570,7 +1618,8 @@ fit_levelの基準:
         portfolio_summary: Optional[Dict[str, Any]] = None,
         usd_jpy_rate_detail: Optional[Dict[str, Any]] = None,
         force: bool = False,
-        ttl_seconds: int = DEFAULT_TTL_SECONDS
+        ttl_seconds: int = DEFAULT_TTL_SECONDS,
+        max_stock_allocation_pct: Optional[float] = None
     ) -> Dict[str, Any]:
         """
         専用プリセット・フィルタ等で絞り込まれた銘柄群の中から、
@@ -1598,9 +1647,12 @@ fit_levelの基準:
         policy_prompt = config.get("policy_prompt", "")
         prompt_hash = self._get_prompt_hash(policy_prompt)
 
-        # キャッシュキー作成 (v2: Issue #382 仕込み株価現在値逆転解消)
+        max_alloc = max_stock_allocation_pct if max_stock_allocation_pct is not None else self.policy_manager.get_max_stock_allocation_pct()
+
+        # キャッシュキー作成 (v3: Issue #399 上限比率・超過銘柄集合を含める)
         codes_str = "_".join(sorted([str(a.get("code", "")) for a in filtered_assets]))
-        cache_key_raw = f"filtered_rec_v2_{codes_str}_{preset_name or ''}"
+        over_codes_str = "_".join(sorted([str(a.get("code", "")) for a in filtered_assets if a.get("is_over_limit")]))
+        cache_key_raw = f"filtered_rec_v3_{codes_str}_{preset_name or ''}_{max_alloc}_{over_codes_str}"
         cache_key = hashlib.sha256(cache_key_raw.encode('utf-8')).hexdigest()[:24]
 
         now = time.time()
@@ -1681,9 +1733,9 @@ fit_levelの基準:
    - DOE（3.5%以上下限）の明記、または連続増配（5〜10年以上）や累進配当などの「減配耐性」を最も高く評価し、最上位（コア枠）に選定してください。
 3. 【過熱感の排除】:
    - PBR 1.5倍以下（理想は1.0倍割れ）を優先し、PBR 2.0倍超やPER 20倍超の高バリュエーション銘柄は評価を大幅に割り引いてください。
-4. 【ポートフォリオ配当比率（集中防止と新規分散）】:
-   - 既に保有していて「配当比（ポートフォリオ年間配当に占める割合）」が10%〜15%以上の銘柄は、配当集中リスクを避けるため順位を抑えてください。
-   - 「配当比:0%(新規)」の未保有銘柄、または低シェアの優良銘柄は、ポートフォリオの分散効果が高いとして優先的に推奨してください。
+4. 【ポートフォリオ配当比率・総資産上限（集中防止と新規分散）】:
+   - 既に保有していて「配当比」が10%〜15%以上の銘柄や、「資産比」が設定上限（{max_alloc:.1f}%）を超過して `[上限超過⚠️]` が付いている銘柄は、買いすぎ・集中投資リスクを避けるため推奨順位を大きく下げ、選出する場合も買い増し非推奨（警告）として記載してください。
+   - 「配当比:0%(新規)」や「資産比:0%」の未保有銘柄、または低シェアの優良銘柄は、ポートフォリオの分散効果が高いとして優先的に推奨してください。
 5. 【100銘柄分散上限目安の明示】:
    - 銘柄ごとの枠組み（コア枠またはサテライト枠）に応じた購入上限金額・比率目安を `investment_cap_str` に明記してください。
 

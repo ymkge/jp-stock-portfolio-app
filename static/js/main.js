@@ -2384,6 +2384,12 @@ document.addEventListener('DOMContentLoaded', () => {
                     }
                     policyModelSelect.value = config.selected_model || 'gemini-flash-latest';
                     policyPromptTextarea.value = config.policy_prompt || '';
+                    const maxAllocInput = document.getElementById('policy-max-allocation-input');
+                    if (maxAllocInput) {
+                        maxAllocInput.value = (config.max_stock_allocation_pct !== undefined && config.max_stock_allocation_pct !== null)
+                            ? config.max_stock_allocation_pct
+                            : 3.0;
+                    }
                 }
             } catch (e) {
                 console.error('Failed to load investment policy config:', e);
@@ -2410,6 +2416,8 @@ document.addEventListener('DOMContentLoaded', () => {
             const apiKeyVal = policyApiKeyInput.value.trim();
             const modelVal = policyModelSelect.value;
             const promptVal = policyPromptTextarea.value.trim();
+            const maxAllocInput = document.getElementById('policy-max-allocation-input');
+            const maxAllocVal = maxAllocInput ? parseFloat(maxAllocInput.value) : null;
             
             try {
                 const payload = {
@@ -2417,6 +2425,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     policy_prompt: promptVal
                 };
                 if (apiKeyVal) payload.api_key = apiKeyVal;
+                if (maxAllocVal !== null && !isNaN(maxAllocVal)) {
+                    payload.max_stock_allocation_pct = maxAllocVal;
+                }
 
                 const res = await fetch('/api/investment-policy', {
                     method: 'POST',
@@ -2754,6 +2765,18 @@ document.addEventListener('DOMContentLoaded', () => {
                             (data.investment_cap && data.investment_cap.tier && data.investment_cap.tier.includes('サテライト')) || 
                             data.fit_level === 'caution';
 
+        const concFlag = data.concentration_flag || null;
+        const isOverConc = Boolean(concFlag && concFlag.is_over_limit);
+        const concBannerHtml = isOverConc ? `
+            <div class="concentration-alert-banner" role="alert">
+                🚨 <strong>集中投資アラート（買いすぎ注意）:</strong> ${escapeHtml(concFlag.warning_message || `現在の保有比率 (${concFlag.current_ratio_pct}%) が設定上限 (${concFlag.max_ratio_pct}%) を上回っています。新規買い増しは控えめに検討してください。`)}
+            </div>
+        ` : '';
+        const concMetaHtml = (!isOverConc && concFlag && concFlag.holding_market_value > 0 && concFlag.total_assets > 0) ? `
+            <span class="meta-strip-divider">|</span>
+            <span class="concentration-ratio-ok">【保有比率】 ${Number(concFlag.current_ratio_pct).toFixed(1)}% (上限 ${Number(concFlag.max_ratio_pct).toFixed(1)}%)</span>
+        ` : '';
+
         const html = `
             <div class="llm-card">
                 <div class="llm-card-header">
@@ -2768,6 +2791,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     <small class="llm-model-tag">Model: ${data.model_used || 'Gemini'}</small>
                 </div>
 
+                ${concBannerHtml}
+
                 <div class="llm-meta-strip">
                     <span>【概算配当利回り】 ${data.estimated_yield}</span>
                     <span class="meta-strip-divider">|</span>
@@ -2779,6 +2804,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         ${data.investment_cap.max_shares_str ? `(${escapeHtml(data.investment_cap.max_shares_str)})` : ''}
                     </span>
                     ` : ''}
+                    ${concMetaHtml}
                 </div>
 
                 <!-- フルワイド: 総合判定サマリー -->
@@ -3320,6 +3346,11 @@ document.addEventListener('DOMContentLoaded', () => {
             const capLimitBadge = item.investment_cap_str ? 
                 `<span class="rec-mini-badge ${isRecSatellite ? 'badge-cap-satellite' : 'badge-cap-core'}">🎯 ${escapeHtml(item.investment_cap_str)}</span>` : '';
 
+            const recConc = item.concentration_flag || null;
+            const recConcBadge = (recConc && recConc.is_over_limit)
+                ? `<span class="rec-mini-badge badge-concentration-over" title="${escapeHtml(recConc.warning_message || '')}">🚨 上限超過 (${Number(recConc.current_ratio_pct).toFixed(1)}% / 上限${Number(recConc.max_ratio_pct).toFixed(1)}%)</span>`
+                : '';
+
             return `
                 <div class="recommendation-card ${rankClass} mb-3">
                     <div class="card-header">
@@ -3342,8 +3373,9 @@ document.addEventListener('DOMContentLoaded', () => {
                                 </div>
                             </div>
                         </div>
-                        ${(roleBadge || yieldBadge || shieldBadge || contribBadge || currentPriceBadge || targetBuyBadge || capLimitBadge) ? `
+                        ${(roleBadge || yieldBadge || shieldBadge || contribBadge || currentPriceBadge || targetBuyBadge || capLimitBadge || recConcBadge) ? `
                             <div class="rec-badge-strip">
+                                ${recConcBadge}
                                 ${roleBadge}
                                 ${yieldBadge}
                                 ${shieldBadge}

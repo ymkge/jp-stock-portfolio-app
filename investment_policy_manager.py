@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import threading
 import fcntl
@@ -107,8 +108,21 @@ DEFAULT_POLICY_PROMPT = """# 役割とミッション
 # 【セキュリティ原則】ファイル上に API Key などの認証情報は一切保存しない
 DEFAULT_CONFIG: Dict[str, Any] = {
     "selected_model": "gemini-flash-latest",
-    "policy_prompt": DEFAULT_POLICY_PROMPT
+    "policy_prompt": DEFAULT_POLICY_PROMPT,
+    "max_stock_allocation_pct": 3.0
 }
+
+def _normalize_max_allocation_pct(val: Any, default: float = 3.0) -> float:
+    """1銘柄あたりの総資産上限比率(%)を 0.5〜5.0 の有限数値に正規化する (#399)"""
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        f = float(val)
+    except (ValueError, TypeError):
+        return default
+    if not math.isfinite(f):
+        return default
+    return round(max(0.5, min(5.0, f)), 1)
 
 class InvestmentPolicyManager:
     """
@@ -189,7 +203,13 @@ class InvestmentPolicyManager:
 
             return data
 
-    def save_config(self, api_key: Optional[str] = None, selected_model: Optional[str] = None, policy_prompt: Optional[str] = None) -> Dict[str, Any]:
+    def save_config(
+        self,
+        api_key: Optional[str] = None,
+        selected_model: Optional[str] = None,
+        policy_prompt: Optional[str] = None,
+        max_stock_allocation_pct: Optional[float] = None
+    ) -> Dict[str, Any]:
         with self._thread_lock:
             current = self.load_config()
             if api_key is not None and api_key.strip():
@@ -200,6 +220,11 @@ class InvestmentPolicyManager:
                 current["selected_model"] = selected_model.strip()
             if policy_prompt is not None:
                 current["policy_prompt"] = policy_prompt.strip()
+            if max_stock_allocation_pct is not None:
+                current["max_stock_allocation_pct"] = _normalize_max_allocation_pct(
+                    max_stock_allocation_pct,
+                    default=current.get("max_stock_allocation_pct", 3.0)
+                )
             
             self._save_data_internal(current)
             return current
@@ -239,8 +264,14 @@ class InvestmentPolicyManager:
             "has_api_key": bool(effective_key),
             "is_using_env_key": has_env_key,
             "selected_model": config.get("selected_model", "gemini-flash-latest"),
-            "policy_prompt": config.get("policy_prompt", DEFAULT_POLICY_PROMPT)
+            "policy_prompt": config.get("policy_prompt", DEFAULT_POLICY_PROMPT),
+            "max_stock_allocation_pct": self.get_max_stock_allocation_pct()
         }
+
+    def get_max_stock_allocation_pct(self) -> float:
+        """1銘柄あたりの総資産上限比率(%) (デフォルト: 3.0, 範囲: 0.5〜5.0) を安全に取得"""
+        config = self.load_config()
+        return _normalize_max_allocation_pct(config.get("max_stock_allocation_pct"), default=3.0)
 
     def get_selected_model(self) -> str:
         """設定されたGeminiモデル（デフォルト: gemini-flash-latest）を取得"""

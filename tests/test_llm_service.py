@@ -1698,3 +1698,41 @@ def test_gemini_api_key_sanitized_in_errors(mock_post, policy_manager):
 
 
 
+
+
+def test_concentration_flag_prompts_and_cache_issue399(policy_manager):
+    """Issue #399: diagnose_stock・パイプフォーマット・おすすめ5選キャッシュキーの上限超過対応検証"""
+    policy_manager.save_config(api_key="test_api_key_dummy_399", max_stock_allocation_pct=3.0)
+    service = LLMDiagnosisService(policy_manager=policy_manager)
+
+    # 1. _format_assets_to_pipe_lines に資産比と超過警告マークが出力されること
+    pipe_str = service._format_assets_to_pipe_lines([
+        {"code": "8306", "name": "三菱UFJ", "portfolio_weight_pct": 4.5, "is_over_limit": True, "holding_quantity": 200, "dividend_contribution": 5.0},
+        {"code": "9432", "name": "NTT", "portfolio_weight_pct": 1.2, "is_over_limit": False, "holding_quantity": 100, "dividend_contribution": 2.0}
+    ])
+    assert "資産比:4.5%[上限超過⚠️]" in pipe_str
+    assert "資産比:1.2%" in pipe_str
+
+    # 2. diagnose_stock のプロンプトに集中投資アラートが含まれ、上限超過フラグ変化時はキャッシュをバイパスすること
+    mock_json = '{"fit_level": "caution", "confidence_score": 70, "decision_label": "【買い増し非推奨】", "summary": "上限超過"}'
+    mock_res = MagicMock()
+    mock_res.status_code = 200
+    mock_res.json.return_value = {"candidates": [{"content": {"parts": [{"text": mock_json}]}}]}
+
+    stock_data = {"code": "8306", "name": "三菱UFJ", "asset_type": "jp_stock", "price": 2000}
+    flag_ok = {"is_over_limit": False, "current_ratio_pct": 2.0, "max_ratio_pct": 3.0, "holding_market_value": 200000, "total_assets": 10000000}
+    flag_over = {"is_over_limit": True, "current_ratio_pct": 4.5, "max_ratio_pct": 3.0, "holding_market_value": 450000, "total_assets": 10000000}
+
+    with patch("requests.post", return_value=mock_res) as mock_post:
+        # 初回 (上限内)
+        r1 = service.diagnose_stock(stock_data, {"total_market_value": 10000000}, concentration_flag=flag_ok)
+        assert r1["concentration_flag"]["is_over_limit"] is False
+        assert mock_post.call_count == 1
+
+        # 2回目 (上限超過に変化 → キャッシュヒットせず再評価され、プロンプトに警告が入る)
+        r2 = service.diagnose_stock(stock_data, {"total_market_value": 10000000}, concentration_flag=flag_over)
+        assert r2["concentration_flag"]["is_over_limit"] is True
+        assert mock_post.call_count == 2
+        prompt_sent = mock_post.call_args.kwargs["json"]["contents"][0]["parts"][0]["text"]
+        assert "集中投資アラート" in prompt_sent
+        assert "4.5%" in prompt_sent

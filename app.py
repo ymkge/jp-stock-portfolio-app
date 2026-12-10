@@ -2612,6 +2612,7 @@ class InvestmentPolicySaveRequest(BaseModel):
     api_key: Optional[str] = None
     selected_model: Optional[str] = None
     policy_prompt: Optional[str] = None
+    max_stock_allocation_pct: Optional[float] = None
     reset: bool = False
 
 class LLMDiagnoseRequest(BaseModel):
@@ -2641,7 +2642,8 @@ async def save_investment_policy(req: InvestmentPolicySaveRequest):
             policy_manager_instance.save_config(
                 api_key=req.api_key,
                 selected_model=req.selected_model,
-                policy_prompt=req.policy_prompt
+                policy_prompt=req.policy_prompt,
+                max_stock_allocation_pct=req.max_stock_allocation_pct
             )
         # 投資方針更新成功時にLLMキャッシュを一括破棄
         llm_service_instance.clear_cache()
@@ -2673,6 +2675,114 @@ async def fetch_asset_data_smart_cached(code: str, asset_type: str = "jp_stock")
     except Exception as e:
         logger.error(f"Error in fetch_asset_data_smart_cached for {code}: {e}")
         return {"code": code, "asset_type": asset_type, "error": str(e)}, False
+
+def _build_concentration_flag(
+    holding_market_value: float,
+    total_assets: float,
+    max_ratio_pct: float
+) -> Dict[str, Any]:
+    """
+    保有銘柄評価額の総資産比率および設定上限超過フラグを構築する (#399)。
+    total_assets <= 0 または holding_market_value <= 0 の場合はゼロ除算および誤超過判定を防ぐためスキップ扱いとする。
+    """
+    try:
+        mv = float(holding_market_value or 0.0)
+    except (ValueError, TypeError):
+        mv = 0.0
+    try:
+        tot = float(total_assets or 0.0)
+    except (ValueError, TypeError):
+        tot = 0.0
+    try:
+        max_pct = float(max_ratio_pct or 3.0)
+    except (ValueError, TypeError):
+        max_pct = 3.0
+
+    if mv <= 0 or tot <= 0:
+        return {
+            "is_over_limit": False,
+            "current_ratio_pct": 0.0,
+            "max_ratio_pct": round(max_pct, 1),
+            "holding_market_value": round(max(0.0, mv)),
+            "total_assets": round(max(0.0, tot)),
+            "warning_message": ""
+        }
+
+    current_ratio_pct = round((mv / tot) * 100.0, 2)
+    is_over_limit = current_ratio_pct > max_pct
+    warning_message = (
+        f"⚠️ 保有比率 {current_ratio_pct:.1f}% (上限 {max_pct:.1f}% 超過) — 買いすぎ注意"
+        if is_over_limit
+        else ""
+    )
+
+    return {
+        "is_over_limit": is_over_limit,
+        "current_ratio_pct": current_ratio_pct,
+        "max_ratio_pct": round(max_pct, 1),
+        "holding_market_value": round(mv),
+        "total_assets": round(tot),
+        "warning_message": warning_message
+    }
+
+
+async def _get_usd_jpy_rate_safe() -> Optional[float]:
+    """ドル円為替レートを安全に取得する（スクレイパー失敗時はDBキャッシュへフォールバック）"""
+    try:
+        rate = await asyncio.to_thread(scraper.get_exchange_rate, "USDJPY=X")
+        if rate is not None and float(rate) > 0:
+            return float(rate)
+    except Exception as e:
+        logger.warning(f"Failed to fetch USDJPY=X rate: {e}")
+
+    try:
+        db_fx = history_manager.get_latest_daily_data("USDJPY=X")
+        if db_fx and db_fx.get("price") not in (None, "", "N/A", "--"):
+            val = float(str(db_fx["price"]).replace(",", ""))
+            if val > 0:
+                return val
+    except Exception as e:
+        logger.warning(f"Failed to load USDJPY=X from DB cache: {e}")
+    return None
+
+
+def _calc_asset_holding_market_value_jpy(
+    asset_data: Dict[str, Any],
+    holdings: List[Dict[str, Any]],
+    usd_jpy_rate: Optional[float]
+) -> Optional[float]:
+    """複数口座分の保有リストから円建て保有評価額合計を算出する (#399)"""
+    if not holdings:
+        return 0.0
+
+    asset_copy = dict(asset_data)
+    asset_type = asset_copy.get("asset_type", "jp_stock")
+    if asset_type == "us_stock" and not asset_copy.get("currency"):
+        asset_copy["currency"] = "USD"
+
+    is_usd = asset_copy.get("currency") == "USD"
+    if is_usd and (usd_jpy_rate is None or usd_jpy_rate <= 0):
+        # 為替不明時にドルを円と誤認して過小/過大評価するのを防ぐ
+        return None
+
+    exchange_rates = {"JPY": 1.0, "USD": float(usd_jpy_rate) if usd_jpy_rate else 1.0}
+    total_mv = 0.0
+    has_valid = False
+    for h in holdings:
+        try:
+            qty = float(h.get("quantity", 0) or 0)
+            if qty <= 0:
+                continue
+            vals = portfolio_manager.calculate_holding_values(asset_copy, h, exchange_rates, TAX_CONFIG)
+            mv = vals.get("market_value")
+            if isinstance(mv, (int, float)):
+                total_mv += float(mv)
+                has_valid = True
+        except Exception:
+            continue
+
+    return total_mv if has_valid else 0.0
+
 
 @app.post("/api/llm/diagnose")
 async def diagnose_stock_with_llm(req: LLMDiagnoseRequest):
@@ -2706,8 +2816,41 @@ async def diagnose_stock_with_llm(req: LLMDiagnoseRequest):
         except Exception as pe:
             logger.warning(f"Failed to fetch portfolio summary for {code}: {pe}")
 
-        # LLM診断サービス呼び出し (forceフラグを引き渡し)
-        res = llm_service_instance.diagnose_stock(stock_data, portfolio_summary, force=req.force)
+        # 集中投資上限超過フラグの算出 (#399)
+        max_ratio_pct = policy_manager_instance.get_max_stock_allocation_pct()
+        total_assets = 0.0
+        try:
+            total_assets = float(portfolio_summary.get("total_market_value") or 0.0)
+        except (ValueError, TypeError):
+            total_assets = 0.0
+
+        holding_mv = 0.0
+        try:
+            portfolio_list = portfolio_manager.load_portfolio() or []
+            matched_pf = next((p for p in portfolio_list if str(p.get("code")) == str(code)), None)
+            holdings = matched_pf.get("holdings", []) if isinstance(matched_pf, dict) else []
+            if holdings:
+                usd_jpy_rate = None
+                if asset_type == "us_stock" or stock_data.get("currency") == "USD":
+                    usd_jpy_rate = await _get_usd_jpy_rate_safe()
+                calc_mv = _calc_asset_holding_market_value_jpy(stock_data, holdings, usd_jpy_rate)
+                holding_mv = calc_mv if calc_mv is not None else 0.0
+        except Exception as ce:
+            logger.warning(f"Failed to compute holding market value for {code}: {ce}")
+            holding_mv = 0.0
+
+        concentration_flag = _build_concentration_flag(holding_mv, total_assets, max_ratio_pct)
+
+        # LLM診断サービス呼び出し (forceフラグおよび集中投資フラグを引き渡し)
+        res = llm_service_instance.diagnose_stock(
+            stock_data,
+            portfolio_summary,
+            force=req.force,
+            concentration_flag=concentration_flag
+        )
+        # キャッシュヒット時も含め、常に最新の保有比率・上限超過フラグを返却する (#399)
+        if isinstance(res, dict) and not res.get("error"):
+            res["concentration_flag"] = concentration_flag
         return res
 
     except HTTPException as he:
@@ -3779,11 +3922,34 @@ async def get_filtered_recommendations(req: FilteredRecommendationRequest):
         # 処理済み銘柄データおよびサマリーを取得
         all_data, summary = await _get_processed_asset_data()
 
-        # ポートフォリオ全体の年間配当総額を集計し、各銘柄の配当構成比(dividend_contribution)および保有株数を算出
+        # ドル円為替レート詳細の取得（米国株の円換算およびAIプロンプト用）
+        usd_jpy_detail = None
+        try:
+            usd_jpy_detail = await asyncio.to_thread(scraper.get_exchange_rate_detail, "USDJPY=X")
+        except Exception as fe:
+            logger.warning(f"Failed to fetch exchange rate detail for AI recommendation: {fe}")
+
+        usd_jpy_rate: Optional[float] = None
+        if isinstance(usd_jpy_detail, dict) and usd_jpy_detail.get("rate"):
+            try:
+                usd_jpy_rate = float(usd_jpy_detail["rate"])
+            except (ValueError, TypeError):
+                usd_jpy_rate = None
+        if usd_jpy_rate is None:
+            has_us_holding = any(
+                (a.get("asset_type") == "us_stock" or a.get("currency") == "USD") and a.get("holdings")
+                for a in all_data
+            )
+            if has_us_holding:
+                usd_jpy_rate = await _get_usd_jpy_rate_safe()
+
+        # ポートフォリオ全体の年間配当総額・総評価額(円)を集計し、各銘柄の配当構成比・保有評価額・総資産比率を算出 (#316, #399)
         total_annual_div = 0.0
+        total_mv = 0.0
         for item in all_data:
-            qty = 0
-            for h in item.get("holdings", []):
+            holdings = item.get("holdings", [])
+            qty = 0.0
+            for h in holdings:
                 qty += float(h.get("quantity", 0) or 0)
             raw_ann_div = item.get("annual_dividend", 0)
             ann_div = 0.0
@@ -3796,11 +3962,21 @@ async def get_filtered_recommendations(req: FilteredRecommendationRequest):
             item["est_annual_div_total"] = qty * ann_div
             total_annual_div += item["est_annual_div_total"]
 
+            mv = _calc_asset_holding_market_value_jpy(item, holdings, usd_jpy_rate)
+            item["holding_market_value"] = mv if mv is not None else 0.0
+            total_mv += item["holding_market_value"]
+
+        max_ratio_pct = policy_manager_instance.get_max_stock_allocation_pct()
         for item in all_data:
             if total_annual_div > 0 and item.get("est_annual_div_total", 0) > 0:
                 item["dividend_contribution"] = round((item["est_annual_div_total"] / total_annual_div) * 100, 2)
             else:
                 item["dividend_contribution"] = 0.0
+
+            c_flag = _build_concentration_flag(item.get("holding_market_value", 0.0), total_mv, max_ratio_pct)
+            item["portfolio_weight_pct"] = c_flag["current_ratio_pct"]
+            item["is_over_limit"] = c_flag["is_over_limit"]
+            item["concentration_flag"] = c_flag
 
         target_assets = [a for a in all_data if str(a.get("code")) in req.filtered_codes]
 
@@ -3846,9 +4022,10 @@ async def get_filtered_recommendations(req: FilteredRecommendationRequest):
             except (ValueError, TypeError):
                 is_pbr_fair = 1
 
-            # 4. 配当比率の考慮 (既にポートフォリオ配当の15%以上を占める銘柄は過度な集中を抑制)
+            # 4. 配当比率・総資産上限比率の考慮 (配当15%以上または総資産上限超過銘柄は過度な集中を抑制)
             div_contrib = asset.get("dividend_contribution", 0.0) or 0.0
-            not_overconcentrated = 0 if div_contrib >= 15.0 else 1
+            is_over_limit = bool(asset.get("is_over_limit", False))
+            not_overconcentrated = 0 if (div_contrib >= 15.0 or is_over_limit) else 1
 
             # 5. シグナルレベル & 総合スコア
             sig_level = 0
@@ -3863,22 +4040,20 @@ async def get_filtered_recommendations(req: FilteredRecommendationRequest):
         target_assets.sort(key=get_sort_key, reverse=True)
         top_assets = target_assets[:30]  # 最大30件に制限してトークン溢れを物理防止
 
-        # ドル円為替レート詳細の取得
-        usd_jpy_detail = None
-        try:
-            usd_jpy_detail = scraper.get_exchange_rate_detail("USDJPY=X")
-        except Exception as fe:
-            logger.warning(f"Failed to fetch exchange rate detail for AI recommendation: {fe}")
+        summary_for_llm = dict(summary) if isinstance(summary, dict) else {}
+        if total_mv > 0 and not summary_for_llm.get("total_market_value"):
+            summary_for_llm["total_market_value"] = total_mv
 
         res = llm_service_instance.diagnose_filtered_recommendations(
             filtered_assets=top_assets,
             preset_name=req.preset_name,
-            portfolio_summary=summary,
+            portfolio_summary=summary_for_llm,
             usd_jpy_rate_detail=usd_jpy_detail,
-            force=req.force
+            force=req.force,
+            max_stock_allocation_pct=max_ratio_pct
         )
 
-        # 各推薦銘柄に集計済み情報 (dividend_contribution, holding_quantity等) を直接マージ (#316)
+        # 各推薦銘柄に集計済み情報 (dividend_contribution, holding_quantity, concentration_flag等) を直接マージ (#316, #399)
         if isinstance(res, dict) and "recommendations" in res:
             asset_map = {str(a.get("code")): a for a in all_data}
             for rec in res.get("recommendations", []):
@@ -3889,6 +4064,10 @@ async def get_filtered_recommendations(req: FilteredRecommendationRequest):
                 rec["dividend_yield_val"] = matched.get("dividend_yield") or matched.get("yield")
                 rec["doe"] = matched.get("doe")
                 rec["consecutive_increase_years"] = matched.get("consecutive_increase_years", 0)
+                rec["concentration_flag"] = matched.get(
+                    "concentration_flag",
+                    _build_concentration_flag(0.0, total_mv, max_ratio_pct)
+                )
 
         return res
     except HTTPException as he:

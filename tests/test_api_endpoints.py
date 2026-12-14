@@ -2535,6 +2535,25 @@ def test_filtered_recommendations_concentration_flag_issue399():
         assert recs[1]["concentration_flag"]["current_ratio_pct"] == 50.0
 
 
+def test_sell_completion_alert_html_rendering_issue401():
+    """Issue #401: 全株売却完了時の showAlert 呼び出しで HTML フラグ指定と escapeHtml 適用が行われること"""
+    import re
+    res_js = client.get("/static/js/main.js")
+    assert res_js.status_code == 200
+    js_text = res_js.text
+
+    # 売却完了ブロックを抽出して検証
+    match = re.search(
+        r"売却が完了しました！[\s\S]{0,1500}?showAlert\(\s*successMsg\s*,\s*['\"]success['\"]\s*,\s*([^)]+)\)",
+        js_text
+    )
+    assert match is not None, "showAlert(successMsg, 'success', <isHtml>) must pass 3rd argument"
+    third_arg = match.group(1).strip()
+    assert third_arg != "false"
+    assert "escapeHtml(" in match.group(0)
+
+
+
 
 
 

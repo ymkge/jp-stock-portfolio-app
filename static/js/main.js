@@ -1878,15 +1878,17 @@ document.addEventListener('DOMContentLoaded', () => {
 
                 // 保有管理モーダルの表示更新 (#342)
                 const asset = allAssetsData.find(a => a.code === currentManagingCode);
+                let isHtmlMsg = false;
                 if (asset && asset.holdings && asset.holdings.length > 0) {
                     renderHoldingsList(asset.holdings, asset.asset_type);
                 } else {
-                    // 全株売却完了時: 管理モーダルを閉じ、監視銘柄として維持されている旨を通知
+                    // 全株売却完了時: 管理モーダルを閉じ、監視銘柄として維持されている旨を通知 (#401)
                     closeModal();
-                    successMsg += '<br><small class="text-muted" style="font-size: 0.85em;">※銘柄は監視対象として維持されています（「保有のみ」チェックを外すと一覧で確認できます）</small>';
+                    successMsg = escapeHtml(successMsg) + '<br><small style="font-size: 0.85em; opacity: 0.9;">※銘柄は監視対象として維持されています（「保有のみ」チェックを外すと一覧で確認できます）</small>';
+                    isHtmlMsg = true;
                 }
 
-                showAlert(successMsg, 'success');
+                showAlert(successMsg, 'success', isHtmlMsg);
             } catch (err) {
                 showAlert(`売却エラー: ${err.message}`, 'error');
             }

@@ -40,13 +40,47 @@ class LLMDiagnosisService:
             self._industry_daily_cache.clear()
             self._market_volatility_cache.clear()
 
+    @staticmethod
+    def _format_anomaly_context_for_prompt(anomaly_context: Optional[Dict[str, Any]]) -> str:
+        """当月のアノマリー・購入おすすめ率・定量目安をプロンプト用テキストに整形する (#403)"""
+        if not anomaly_context or not isinstance(anomaly_context, dict) or not anomaly_context.get("month"):
+            return ""
+        month = anomaly_context.get("month")
+        title = anomaly_context.get("title", "")
+        score = anomaly_context.get("score", 50)
+        stance = anomaly_context.get("stance", "selective_dip")
+        stance_label = anomaly_context.get("stance_label", "")
+        criteria = anomaly_context.get("target_criteria", "")
+        metrics = anomaly_context.get("target_metrics", [])
+        metrics_str = " / ".join([str(m) for m in metrics if m]) if isinstance(metrics, list) else ""
+
+        caution_note = ""
+        if stance == "cautious_defense":
+            caution_note = (
+                "\n  * ⚠️【季節性・市場環境警戒指示】: 今月は購入控えめ推奨時期のため、"
+                "第1仕込みラインよりも第2岩盤ライン（深い押し目）を重視し、打診買い・慎重なロット配分を推奨してください。"
+            )
+        elif stance == "selective_dip":
+            caution_note = (
+                "\n  * 🟡【選別・押し目買い指示】: 方向感が交錯しやすい時期のため、上記定量目安を満たす銘柄の押し目に限定して評価してください。"
+            )
+
+        return (
+            f"\n- 当月（{month}月）の投資アノマリー: {title}"
+            f"\n- 今月の購入おすすめ率: {score}% ({stance_label})"
+            f"\n- 季節性選別方針: {criteria}"
+            + (f" [定量目安: {metrics_str}]" if metrics_str else "")
+            + caution_note
+        )
+
     def diagnose_stock(
         self, 
         stock_data: Dict[str, Any], 
         portfolio_summary: Optional[Dict[str, Any]] = None,
         force: bool = False,
         ttl_seconds: int = DEFAULT_TTL_SECONDS,
-        concentration_flag: Optional[Dict[str, Any]] = None
+        concentration_flag: Optional[Dict[str, Any]] = None,
+        anomaly_context: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """
         銘柄データおよびポートフォリオサマリーと投資方針プロンプトに基づき、
@@ -74,6 +108,8 @@ class LLMDiagnosisService:
         prompt_hash = self._get_prompt_hash(policy_prompt)
         cur_over = bool(concentration_flag.get("is_over_limit")) if isinstance(concentration_flag, dict) else False
         cur_max_pct = concentration_flag.get("max_ratio_pct") if isinstance(concentration_flag, dict) else None
+        cur_anom_month = anomaly_context.get("month") if isinstance(anomaly_context, dict) else None
+        cur_anom_stance = anomaly_context.get("stance") if isinstance(anomaly_context, dict) else None
         now = time.time()
 
         # --- 1. キャッシュチェック (force=False かつ 有効な場合) ---
@@ -88,13 +124,19 @@ class LLMDiagnosisService:
                         cached_entry.get("is_over_limit") == cur_over
                         and cached_entry.get("max_ratio_pct") == cur_max_pct
                     )
+                    same_anom = (
+                        cached_entry.get("anomaly_month") == cur_anom_month
+                        and cached_entry.get("anomaly_stance") == cur_anom_stance
+                    )
 
-                    if not is_expired and same_model and same_hash and same_conc:
+                    if not is_expired and same_model and same_hash and same_conc and same_anom:
                         res = dict(cached_entry["result"])
                         res["is_cached"] = True
                         res["diagnosed_at"] = cached_entry["diagnosed_at_str"]
                         if concentration_flag is not None:
                             res["concentration_flag"] = concentration_flag
+                        if anomaly_context:
+                            res["anomaly_context"] = anomaly_context
                         cached_entry["last_accessed"] = now
                         return res
 
@@ -105,7 +147,8 @@ class LLMDiagnosisService:
             selected_model,
             policy_prompt,
             api_key,
-            concentration_flag=concentration_flag
+            concentration_flag=concentration_flag,
+            anomaly_context=anomaly_context
         )
 
         # --- 3. キャッシュ保存（エラー結果は絶対にキャッシュしない） ---
@@ -115,6 +158,8 @@ class LLMDiagnosisService:
             result["diagnosed_at"] = diagnosed_at_str
             if concentration_flag is not None:
                 result["concentration_flag"] = concentration_flag
+            if anomaly_context:
+                result["anomaly_context"] = anomaly_context
 
             with self._lock:
                 # MAX_CACHE_SIZE 超過時は LRU 破棄 (アクセス日時が最も古い項目を削除)
@@ -129,6 +174,8 @@ class LLMDiagnosisService:
                     "prompt_hash": prompt_hash,
                     "is_over_limit": cur_over,
                     "max_ratio_pct": cur_max_pct,
+                    "anomaly_month": cur_anom_month,
+                    "anomaly_stance": cur_anom_stance,
                     "diagnosed_at_str": diagnosed_at_str,
                     "result": dict(result)
                 }
@@ -324,9 +371,16 @@ class LLMDiagnosisService:
         selected_model: str, 
         policy_prompt: str,
         api_key: str,
-        concentration_flag: Optional[Dict[str, Any]] = None
+        concentration_flag: Optional[Dict[str, Any]] = None,
+        anomaly_context: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
-        prompt_text = self._build_prompt(stock_data, portfolio_summary, policy_prompt, concentration_flag=concentration_flag)
+        prompt_text = self._build_prompt(
+            stock_data,
+            portfolio_summary,
+            policy_prompt,
+            concentration_flag=concentration_flag,
+            anomaly_context=anomaly_context
+        )
 
         payload = {
             "contents": [
@@ -659,7 +713,8 @@ class LLMDiagnosisService:
         stock_data: Dict[str, Any],
         portfolio_summary: Optional[Dict[str, Any]],
         policy_prompt: str,
-        concentration_flag: Optional[Dict[str, Any]] = None
+        concentration_flag: Optional[Dict[str, Any]] = None,
+        anomaly_context: Optional[Dict[str, Any]] = None
     ) -> str:
         code = stock_data.get("code", "")
         name = stock_data.get("name", "")
@@ -826,7 +881,7 @@ class LLMDiagnosisService:
 - 下値参考指標 (定量的安全網データ):
 {downside_metrics['summary_text']}
 - 100銘柄分散投資ポリシーに基づく購入上限参考指標:
-{cap_metrics['summary_text']}{concentration_text}
+{cap_metrics['summary_text']}{concentration_text}{self._format_anomaly_context_for_prompt(anomaly_context)}
 
 ---
 
@@ -1619,7 +1674,8 @@ fit_levelの基準:
         usd_jpy_rate_detail: Optional[Dict[str, Any]] = None,
         force: bool = False,
         ttl_seconds: int = DEFAULT_TTL_SECONDS,
-        max_stock_allocation_pct: Optional[float] = None
+        max_stock_allocation_pct: Optional[float] = None,
+        anomaly_context: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """
         専用プリセット・フィルタ等で絞り込まれた銘柄群の中から、
@@ -1648,11 +1704,13 @@ fit_levelの基準:
         prompt_hash = self._get_prompt_hash(policy_prompt)
 
         max_alloc = max_stock_allocation_pct if max_stock_allocation_pct is not None else self.policy_manager.get_max_stock_allocation_pct()
+        anom_month = (anomaly_context.get("month") or "") if isinstance(anomaly_context, dict) else ""
+        anom_stance = (anomaly_context.get("stance") or "") if isinstance(anomaly_context, dict) else ""
 
-        # キャッシュキー作成 (v3: Issue #399 上限比率・超過銘柄集合を含める)
+        # キャッシュキー作成 (v4: Issue #399 上限比率・超過銘柄 + Issue #403 アノマリー月・スタンスを含める)
         codes_str = "_".join(sorted([str(a.get("code", "")) for a in filtered_assets]))
         over_codes_str = "_".join(sorted([str(a.get("code", "")) for a in filtered_assets if a.get("is_over_limit")]))
-        cache_key_raw = f"filtered_rec_v3_{codes_str}_{preset_name or ''}_{max_alloc}_{over_codes_str}"
+        cache_key_raw = f"filtered_rec_v4_{codes_str}_{preset_name or ''}_{max_alloc}_{over_codes_str}_{anom_month}_{anom_stance}"
         cache_key = hashlib.sha256(cache_key_raw.encode('utf-8')).hexdigest()[:24]
 
         now = time.time()
@@ -1685,6 +1743,8 @@ fit_levelの基準:
                                             r["target_buy_price"] = self._calculate_target_buy_price_hint(matched)
                                     except ValueError:
                                         pass
+                        if anomaly_context and isinstance(anomaly_context, dict) and anomaly_context.get("month"):
+                            res["anomaly_context"] = anomaly_context
                         return res
 
         # パイプ区切り形式に圧縮
@@ -1704,6 +1764,8 @@ fit_levelの基準:
                     fx_text += f" (直近高値比 {diff:+.1f}%)"
 
         preset_info = f"【適用中フィルタ/プリセット】: {preset_name}\n" if preset_name else ""
+        anomaly_prompt_text = self._format_anomaly_context_for_prompt(anomaly_context)
+        anomaly_section = f"\n【今月の投資アノマリー・季節性環境】:{anomaly_prompt_text}\n" if anomaly_prompt_text else ""
 
         system_instruction = (
             "あなたは厳格な定量的データと数式ロジックに基づいて株式分析を行う「インカムゲイン特化型・リスク管理専門アナリスト」です。"
@@ -1712,7 +1774,7 @@ fit_levelの基準:
             "購入推奨度の最も高い銘柄を最大5つ厳選して順位付けし、構造化JSONフォーマットで回答してください。"
         )
 
-        user_content = f"""{preset_info}{fx_text}
+        user_content = f"""{preset_info}{fx_text}{anomaly_section}
 
 【ユーザーの基本投資方針と判定基準】:
 {policy_prompt if policy_prompt.strip() else 'インカムゲイン最大化を目指し、予想利回り3.5%以上、DOEや連続増配による還元の盾、PBR1.5倍以下の割安株を厳選する。'}

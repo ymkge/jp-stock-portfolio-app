@@ -2564,3 +2564,59 @@ def test_sell_completion_alert_html_rendering_issue401():
 
 
 
+
+
+def test_anomaly_context_integration_in_llm_and_recommendations_issue403():
+    """Issue #403: 個別AI診断およびAIおすすめ5選 API に当月アノマリーコンテキストが連携・返却されること"""
+    from datetime import datetime, timezone, timedelta
+    jst = timezone(timedelta(hours=9))
+    mock_now_may = datetime(2026, 5, 15, 10, 0, tzinfo=jst)  # 5月 (購入控えめ)
+    mock_stock = {"code": "8306", "name": "三菱UFJ", "asset_type": "jp_stock", "price": "2000", "currency": "JPY"}
+
+    # 1. POST /api/llm/diagnose
+    with patch("history_manager.get_now_jst", return_value=mock_now_may), \
+         patch("history_manager.get_historical_data_for_analysis", return_value=[]), \
+         patch("app.fetch_asset_data_smart_cached", return_value=(mock_stock, True)), \
+         patch("app._enrich_stock_data", return_value=([mock_stock], {})), \
+         patch("history_manager.get_summary_before", return_value={"total_market_value": 10_000_000}), \
+         patch("portfolio_manager.load_portfolio", return_value=[]), \
+         patch("app.llm_service_instance.diagnose_stock") as mock_diag:
+        mock_diag.return_value = {"error": False, "fit_level": "fit", "summary": "OK"}
+
+        res = client.post("/api/llm/diagnose", json={"code": "8306", "asset_type": "jp_stock"})
+        assert res.status_code == 200
+        data = res.json()
+        assert data["anomaly_context"]["month"] == 5
+        assert data["anomaly_context"]["stance"] == "cautious_defense"
+        assert "PER 12倍以下" in data["anomaly_context"]["target_metrics"]
+        assert mock_diag.call_args.kwargs["anomaly_context"]["month"] == 5
+
+    # 2. POST /api/ai-diagnosis/filtered-recommendations
+    mock_all = [
+        {
+            "code": "8306", "name": "三菱UFJ", "asset_type": "jp_stock", "price": "2000", "currency": "JPY",
+            "dividend_yield": "4.0", "doe": "4.0", "pbr": "1.0", "annual_dividend": "80", "score": 12,
+            "holdings": []
+        }
+    ]
+    with patch("history_manager.get_now_jst", return_value=mock_now_may), \
+         patch("history_manager.get_historical_data_for_analysis", return_value=[]), \
+         patch("app._get_processed_asset_data", return_value=(mock_all, {})), \
+         patch("scraper.get_exchange_rate_detail", return_value={"rate": 150.0}), \
+         patch("app.llm_service_instance.diagnose_filtered_recommendations") as mock_rec:
+        mock_rec.return_value = {
+            "error": False,
+            "recommendations": [{"rank": 1, "code": "8306", "name": "三菱UFJ"}],
+            "overall_summary": "テスト"
+        }
+        res_rec = client.post("/api/ai-diagnosis/filtered-recommendations", json={"filtered_codes": ["8306"], "force": True})
+        assert res_rec.status_code == 200
+        rec_data = res_rec.json()
+        assert rec_data["anomaly_context"]["month"] == 5
+        assert rec_data["anomaly_context"]["stance"] == "cautious_defense"
+        assert mock_rec.call_args.kwargs["anomaly_context"]["month"] == 5
+
+    # 3. anomaly_rules.json 欠損時にダミー値を返さず空辞書 {} を返すこと
+    from app import _get_current_month_anomaly_recommendation
+    with patch("app._load_anomaly_rules_data", return_value={}):
+        assert _get_current_month_anomaly_recommendation() == {}

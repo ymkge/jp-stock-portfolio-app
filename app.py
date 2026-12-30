@@ -2676,6 +2676,45 @@ async def fetch_asset_data_smart_cached(code: str, asset_type: str = "jp_stock")
         logger.error(f"Error in fetch_asset_data_smart_cached for {code}: {e}")
         return {"code": code, "asset_type": asset_type, "error": str(e)}, False
 
+def _get_current_month_anomaly_recommendation() -> Dict[str, Any]:
+    """
+    当月（JST基準）の投資アノマリー・購入おすすめ率・スタンス・定量目安を
+    DBキャッシュベースで軽量構築する (#403)。失敗時は安全な空辞書を返す。
+    """
+    try:
+        now_jst = history_manager.get_now_jst()
+        month = now_jst.month
+        data = _load_anomaly_rules_data()
+        raw_monthly_map = data.get("monthly_anomalies", {})
+        month_info = raw_monthly_map.get(str(month)) or raw_monthly_map.get(month)
+        if not isinstance(month_info, dict) or not month_info:
+            return {}
+
+        anomaly_ctx = _build_current_anomaly_context(dt=now_jst, monthly_map=raw_monthly_map)
+        buy_rec = _calculate_anomaly_buy_recommendation(
+            month_info,
+            is_current_month=True,
+            anomaly_context=anomaly_ctx
+        )
+
+        return {
+            "month": month,
+            "title": str(month_info.get("title") or f"{month}月のアノマリー"),
+            "summary": str(month_info.get("summary") or ""),
+            "score": buy_rec["score"],
+            "base_score": buy_rec["base_score"],
+            "is_realtime_adjusted": buy_rec["is_realtime_adjusted"],
+            "stance": buy_rec["stance"],
+            "stance_label": buy_rec["stance_label"],
+            "target_criteria": buy_rec["target_criteria"],
+            "target_metrics": buy_rec["target_metrics"],
+            "factors": buy_rec.get("factors", [])
+        }
+    except Exception as e:
+        logger.warning(f"Failed to build current month anomaly recommendation: {e}")
+        return {}
+
+
 def _build_concentration_flag(
     holding_market_value: float,
     total_assets: float,
@@ -2840,17 +2879,21 @@ async def diagnose_stock_with_llm(req: LLMDiagnoseRequest):
             holding_mv = 0.0
 
         concentration_flag = _build_concentration_flag(holding_mv, total_assets, max_ratio_pct)
+        anomaly_context = _get_current_month_anomaly_recommendation()
 
-        # LLM診断サービス呼び出し (forceフラグおよび集中投資フラグを引き渡し)
+        # LLM診断サービス呼び出し (forceフラグ、集中投資フラグ、アノマリーコンテキストを引き渡し)
         res = llm_service_instance.diagnose_stock(
             stock_data,
             portfolio_summary,
             force=req.force,
-            concentration_flag=concentration_flag
+            concentration_flag=concentration_flag,
+            anomaly_context=anomaly_context
         )
-        # キャッシュヒット時も含め、常に最新の保有比率・上限超過フラグを返却する (#399)
+        # キャッシュヒット時も含め、常に最新の保有比率・上限超過フラグおよびアノマリーコンテキストを返却する (#399, #403)
         if isinstance(res, dict) and not res.get("error"):
             res["concentration_flag"] = concentration_flag
+            if anomaly_context:
+                res["anomaly_context"] = anomaly_context
         return res
 
     except HTTPException as he:
@@ -4044,13 +4087,16 @@ async def get_filtered_recommendations(req: FilteredRecommendationRequest):
         if total_mv > 0 and not summary_for_llm.get("total_market_value"):
             summary_for_llm["total_market_value"] = total_mv
 
+        anomaly_context = _get_current_month_anomaly_recommendation()
+
         res = llm_service_instance.diagnose_filtered_recommendations(
             filtered_assets=top_assets,
             preset_name=req.preset_name,
             portfolio_summary=summary_for_llm,
             usd_jpy_rate_detail=usd_jpy_detail,
             force=req.force,
-            max_stock_allocation_pct=max_ratio_pct
+            max_stock_allocation_pct=max_ratio_pct,
+            anomaly_context=anomaly_context
         )
 
         # 各推薦銘柄に集計済み情報 (dividend_contribution, holding_quantity, concentration_flag等) を直接マージ (#316, #399)
@@ -4068,6 +4114,8 @@ async def get_filtered_recommendations(req: FilteredRecommendationRequest):
                     "concentration_flag",
                     _build_concentration_flag(0.0, total_mv, max_ratio_pct)
                 )
+        if isinstance(res, dict) and not res.get("error") and anomaly_context:
+            res["anomaly_context"] = anomaly_context
 
         return res
     except HTTPException as he:

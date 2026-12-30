@@ -8258,3 +8258,102 @@ body.dark-mode .rec-mini-badge.badge-concentration-over,
     color: #fca5a5;
     border-color: rgba(248, 113, 113, 0.5);
 }
+
+/* アノマリー連携コンテキストバナー (#403) */
+.anomaly-context-banner {
+    padding: 10px 14px;
+    border-radius: 8px;
+    font-size: 0.84rem;
+    line-height: 1.45;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    background: rgba(248, 250, 252, 0.9);
+}
+
+.anomaly-context-banner.is-compact {
+    margin: 8px 0 4px 0;
+    padding: 7px 12px;
+    font-size: 0.8rem;
+}
+
+.anomaly-context-banner.anom-ctx-active {
+    background: rgba(16, 185, 129, 0.08);
+    border-color: rgba(16, 185, 129, 0.35);
+    border-left: 4px solid #10b981;
+}
+
+.anomaly-context-banner.anom-ctx-selective {
+    background: rgba(245, 158, 11, 0.08);
+    border-color: rgba(245, 158, 11, 0.35);
+    border-left: 4px solid #f59e0b;
+}
+
+.anomaly-context-banner.anom-ctx-cautious {
+    background: rgba(239, 68, 68, 0.09);
+    border-color: rgba(239, 68, 68, 0.38);
+    border-left: 4px solid #ef4444;
+}
+
+.anom-ctx-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.anom-ctx-title {
+    font-weight: 600;
+    color: var(--text-color, #1e293b);
+}
+
+.anom-ctx-stance {
+    font-weight: 700;
+    font-size: 0.78rem;
+}
+
+.anom-ctx-criteria {
+    margin-top: 4px;
+    font-size: 0.81rem;
+    color: var(--text-color, #334155);
+}
+
+.anom-ctx-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 5px;
+}
+
+.anom-ctx-pill {
+    display: inline-block;
+    font-size: 0.72rem;
+    font-weight: 700;
+    padding: 1px 8px;
+    border-radius: 9999px;
+    background: rgba(15, 23, 42, 0.06);
+    color: #1e293b;
+    border: 1px solid rgba(15, 23, 42, 0.14);
+}
+
+[data-theme="dark"] .anomaly-context-banner,
+body.dark-mode .anomaly-context-banner,
+.dark-mode .anomaly-context-banner {
+    background: rgba(30, 41, 59, 0.85);
+}
+
+[data-theme="dark"] .anom-ctx-title,
+body.dark-mode .anom-ctx-title,
+.dark-mode .anom-ctx-title,
+[data-theme="dark"] .anom-ctx-criteria,
+body.dark-mode .anom-ctx-criteria,
+.dark-mode .anom-ctx-criteria {
+    color: #f1f5f9;
+}
+
+[data-theme="dark"] .anom-ctx-pill,
+body.dark-mode .anom-ctx-pill,
+.dark-mode .anom-ctx-pill {
+    background: rgba(255, 255, 255, 0.1);
+    color: #f8fafc;
+    border-color: rgba(255, 255, 255, 0.22);
+}

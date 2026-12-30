@@ -1736,3 +1736,64 @@ def test_concentration_flag_prompts_and_cache_issue399(policy_manager):
         prompt_sent = mock_post.call_args.kwargs["json"]["contents"][0]["parts"][0]["text"]
         assert "集中投資アラート" in prompt_sent
         assert "4.5%" in prompt_sent
+
+
+def test_anomaly_context_prompts_and_cache_issue403(policy_manager):
+    """Issue #403: diagnose_stock および diagnose_filtered_recommendations へのアノマリープロンプト注入・キャッシュ分離検証"""
+    policy_manager.save_config(api_key="test_api_key_dummy_403")
+    service = LLMDiagnosisService(policy_manager=policy_manager)
+
+    anom_active = {
+        "month": 4,
+        "title": "新年度相場",
+        "score": 85,
+        "stance": "active_buy",
+        "stance_label": "🟢 積極買い・好機",
+        "target_criteria": "積極買いが有効。",
+        "target_metrics": ["PER 20倍以下", "ROE 10%以上"]
+    }
+    anom_cautious = {
+        "month": 5,
+        "title": "Sell in May",
+        "score": 35,
+        "stance": "cautious_defense",
+        "stance_label": "🔴 購入控えめ・厳選ディフェンス",
+        "target_criteria": "購入控えめ：割安株のみ厳選。",
+        "target_metrics": ["PER 12倍以下", "PBR 1.0倍以下"]
+    }
+
+    mock_json = '{"fit_level": "fit", "confidence_score": 80, "decision_label": "【買い】", "summary": "OK"}'
+    mock_res = MagicMock()
+    mock_res.status_code = 200
+    mock_res.json.return_value = {"candidates": [{"content": {"parts": [{"text": mock_json}]}}]}
+    stock_data = {"code": "7203", "name": "トヨタ", "asset_type": "jp_stock", "price": 2500}
+
+    with patch("requests.post", return_value=mock_res) as mock_post:
+        r1 = service.diagnose_stock(stock_data, {"total_market_value": 10000000}, anomaly_context=anom_active)
+        assert r1["anomaly_context"]["month"] == 4
+        assert mock_post.call_count == 1
+
+        # 月・スタンスが変化 → キャッシュヒットせず再評価され、警戒指示がプロンプトに入る
+        r2 = service.diagnose_stock(stock_data, {"total_market_value": 10000000}, anomaly_context=anom_cautious)
+        assert r2["anomaly_context"]["month"] == 5
+        assert mock_post.call_count == 2
+        prompt_sent = mock_post.call_args.kwargs["json"]["contents"][0]["parts"][0]["text"]
+        assert "5月" in prompt_sent
+        assert "35%" in prompt_sent
+        assert "PER 12倍以下" in prompt_sent
+        assert "第2岩盤ライン" in prompt_sent
+
+    # diagnose_filtered_recommendations でのプロンプト・キャッシュ分離検証
+    rec_json = '{"recommendations": [{"rank": 1, "code": "7203", "name": "トヨタ"}], "overall_summary": "総評"}'
+    mock_rec_res = MagicMock()
+    mock_rec_res.status_code = 200
+    mock_rec_res.json.return_value = {"candidates": [{"content": {"parts": [{"text": rec_json}]}}]}
+
+    with patch("requests.post", return_value=mock_rec_res) as mock_post_rec:
+        service.diagnose_filtered_recommendations([stock_data], anomaly_context=anom_active)
+        assert mock_post_rec.call_count == 1
+        service.diagnose_filtered_recommendations([stock_data], anomaly_context=anom_cautious)
+        assert mock_post_rec.call_count == 2
+        rec_prompt = mock_post_rec.call_args.kwargs["json"]["contents"][0]["parts"][0]["text"]
+        assert "今月の投資アノマリー・季節性環境" in rec_prompt
+        assert "PER 12倍以下" in rec_prompt

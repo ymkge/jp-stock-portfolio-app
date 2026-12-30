@@ -2779,6 +2779,8 @@ document.addEventListener('DOMContentLoaded', () => {
             <span class="concentration-ratio-ok">【保有比率】 ${Number(concFlag.current_ratio_pct).toFixed(1)}% (上限 ${Number(concFlag.max_ratio_pct).toFixed(1)}%)</span>
         ` : '';
 
+        const anomalyBannerHtml = buildAnomalyContextBannerHtml(data.anomaly_context, true);
+
         const html = `
             <div class="llm-card">
                 <div class="llm-card-header">
@@ -2808,6 +2810,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     ` : ''}
                     ${concMetaHtml}
                 </div>
+
+                ${anomalyBannerHtml}
 
                 <!-- フルワイド: 総合判定サマリー -->
                 <div class="llm-section-block theme-highlight-summary" style="margin-top: 10px;">
@@ -3245,14 +3249,39 @@ document.addEventListener('DOMContentLoaded', () => {
     // グローバル公開 (インラインonclick連携用 #370)
     window.fetchAndRenderFilteredRecommendations = fetchAndRenderFilteredRecommendations;
 
+    function buildAnomalyContextBannerHtml(anom, compact = false) {
+        if (!anom || !anom.month) return '';
+        const stanceCls = anom.stance === 'active_buy' ? 'anom-ctx-active' : (anom.stance === 'cautious_defense' ? 'anom-ctx-cautious' : 'anom-ctx-selective');
+        const metrics = Array.isArray(anom.target_metrics) ? anom.target_metrics.slice(0, 4) : [];
+        const pillsHtml = metrics.length > 0
+            ? `<div class="anom-ctx-pills">${metrics.map(m => `<span class="anom-ctx-pill">${escapeHtml(m)}</span>`).join('')}</div>`
+            : '';
+        const criteriaHtml = (!compact && anom.target_criteria)
+            ? `<div class="anom-ctx-criteria">${escapeHtml(anom.target_criteria)}</div>`
+            : '';
+
+        return `
+            <div class="anomaly-context-banner ${stanceCls} ${compact ? 'is-compact' : 'mb-3'}">
+                <div class="anom-ctx-header">
+                    <span class="anom-ctx-title">📅 ${escapeHtml(String(anom.month))}月アノマリー: おすすめ率 <strong>${escapeHtml(String(anom.score))}%</strong></span>
+                    <span class="anom-ctx-stance">${escapeHtml(anom.stance_label || '')}</span>
+                </div>
+                ${criteriaHtml}
+                ${pillsHtml}
+            </div>
+        `;
+    }
+
     function renderFilteredRecommendationReport(data) {
         if (!filteredRecResultsContainer) return;
 
         const recs = data.recommendations || [];
         const summary = data.overall_summary || '';
+        const recAnomalyBannerHtml = buildAnomalyContextBannerHtml(data.anomaly_context, false);
 
         if (recs.length === 0) {
             filteredRecResultsContainer.innerHTML = `
+                ${recAnomalyBannerHtml}
                 <div class="rec-empty-box text-center">
                     <div class="rec-box-header justify-content-center">ℹ️ 推薦候補なし</div>
                     <p class="rec-box-message mb-0">絞り込まれた銘柄群の中に、現在の投資方針（利回り3.5%以上、還元の盾など）の条件を満たす購入推奨銘柄が見つかりませんでした。<br>フィルタ条件を広げるか、投資方針設定を調整してください。</p>
@@ -3418,7 +3447,7 @@ document.addEventListener('DOMContentLoaded', () => {
             `;
         }
 
-        filteredRecResultsContainer.innerHTML = cardsHtml + overallHtml;
+        filteredRecResultsContainer.innerHTML = recAnomalyBannerHtml + cardsHtml + overallHtml;
     }
 
     if (recommendFilteredBtn) {

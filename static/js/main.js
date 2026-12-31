@@ -18,6 +18,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const darkModeToggle = document.getElementById('dark-mode-toggle');
 
     let currentFilteredAssets = [];
+    let latestMetadata = null;
 
     // --- 三点リーダー その他操作メニュードロップダウン制御 ---
     const navMoreToggleBtn = document.getElementById('nav-more-toggle-btn');
@@ -279,6 +280,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function renderUpdateReport(metadata) {
         if (!updateReportContainer || !metadata) return;
+        latestMetadata = metadata;
         if (isSyncing) {
             updateReportContainer.classList.add('hidden');
             return;
@@ -1180,6 +1182,64 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    function renderManagementAllocationSummary(asset) {
+        const el = document.getElementById('management-allocation-summary');
+        if (!el || !asset) return;
+
+        const maxRatioPct = (latestMetadata && typeof latestMetadata.max_stock_allocation_pct === 'number')
+            ? latestMetadata.max_stock_allocation_pct
+            : 3.0;
+
+        let usdJpy = 150.0;
+        if (latestMetadata && Array.isArray(latestMetadata.market_indices)) {
+            const fx = latestMetadata.market_indices.find(i => i.code === 'USDJPY=X');
+            if (fx && fx.price && !isNaN(parseFloat(String(fx.price).replace(/,/g, '')))) {
+                usdJpy = parseFloat(String(fx.price).replace(/,/g, ''));
+            }
+        }
+
+        const calcAssetMvJpy = (a) => {
+            if (!a || !Array.isArray(a.holdings) || a.holdings.length === 0) return 0;
+            const rawP = parseFloat(String(a.price || '').replace(/,/g, ''));
+            if (isNaN(rawP) || rawP <= 0) return 0;
+            const isUsd = (a.asset_type === 'us_stock' || a.currency === 'USD');
+            const unitP = isUsd ? rawP * usdJpy : rawP;
+            const qtySum = a.holdings.reduce((acc, h) => acc + (parseFloat(h.quantity) || 0), 0);
+            return unitP * qtySum;
+        };
+
+        let totalPortfolioMv = 0;
+        (allAssetsData || []).forEach(a => {
+            totalPortfolioMv += calcAssetMvJpy(a);
+        });
+
+        if (totalPortfolioMv <= 0) {
+            el.classList.add('hidden');
+            el.innerHTML = '';
+            return;
+        }
+
+        const assetMv = calcAssetMvJpy(asset);
+        const curRatio = (assetMv / totalPortfolioMv) * 100.0;
+        const maxAllowedMv = totalPortfolioMv * (maxRatioPct / 100.0);
+        const remBudget = Math.round(maxAllowedMv - assetMv);
+        const rawUnitP = parseFloat(String(asset.price || '').replace(/,/g, ''));
+        const isUsdAsset = (asset.asset_type === 'us_stock' || asset.currency === 'USD');
+        const unitPriceJpy = (!isNaN(rawUnitP) && rawUnitP > 0) ? (isUsdAsset ? rawUnitP * usdJpy : rawUnitP) : 0;
+        const remShares = (asset.asset_type !== 'investment_trust' && remBudget > 0 && unitPriceJpy > 0) ? Math.floor(remBudget / unitPriceJpy) : 0;
+        const unitLabel = asset.asset_type === 'investment_trust' ? '口' : '株';
+
+        el.classList.remove('hidden');
+        if (curRatio > maxRatioPct) {
+            el.className = 'management-allocation-summary is-over';
+            el.innerHTML = `🚨 <strong>保有比率: ${curRatio.toFixed(1)}%</strong> (上限 ${maxRatioPct.toFixed(1)}% 超過 / <strong>+${formatNumber(Math.abs(remBudget), 0)}円</strong> 超過) — 買いすぎ注意`;
+        } else {
+            const shareText = remShares > 0 ? ` / 約${formatNumber(remShares, 0)}${unitLabel}` : '';
+            el.className = 'management-allocation-summary is-ok';
+            el.innerHTML = `📊 <strong>保有比率: ${curRatio.toFixed(1)}%</strong> (上限 ${maxRatioPct.toFixed(1)}% まであと <strong>約${formatNumber(Math.max(0, remBudget), 0)}円${shareText}</strong> 購入可能)`;
+        }
+    }
+
     function openManagementModal(code) {
         currentManagingCode = code;
         const asset = allAssetsData.find(s => s.code === code); if (!asset) return;
@@ -1188,6 +1248,10 @@ document.addEventListener('DOMContentLoaded', () => {
         modalOverlay.classList.remove('hidden');
     }
     function renderHoldingsList(holdings, assetType) {
+        const currentAsset = allAssetsData.find(s => s.code === currentManagingCode);
+        if (currentAsset) {
+            renderManagementAllocationSummary(currentAsset);
+        }
         holdingsListContainer.innerHTML = '';
         if (!holdings || holdings.length === 0) { 
             holdingsListContainer.innerHTML = '<p class="no-holdings-message" style="text-align: center; color: var(--secondary-text-color); padding: 1rem 0;">保有情報なし</p>'; 
@@ -2437,6 +2501,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     body: JSON.stringify(payload)
                 });
                 if (res.ok) {
+                    if (latestMetadata && maxAllocVal !== null && !isNaN(maxAllocVal)) {
+                        latestMetadata.max_stock_allocation_pct = Math.max(0.5, Math.min(5.0, maxAllocVal));
+                    }
                     showAlert('投資方針およびAI設定を保存しました。', 'success');
                     closePolicyModal();
                 } else {
@@ -2774,10 +2841,19 @@ document.addEventListener('DOMContentLoaded', () => {
                 🚨 <strong>集中投資アラート（買いすぎ注意）:</strong> ${escapeHtml(concFlag.warning_message || `現在の保有比率 (${concFlag.current_ratio_pct}%) が設定上限 (${concFlag.max_ratio_pct}%) を上回っています。新規買い増しは控えめに検討してください。`)}
             </div>
         ` : '';
-        const concMetaHtml = (!isOverConc && concFlag && concFlag.holding_market_value > 0 && concFlag.total_assets > 0) ? `
-            <span class="meta-strip-divider">|</span>
-            <span class="concentration-ratio-ok">【保有比率】 ${Number(concFlag.current_ratio_pct).toFixed(1)}% (上限 ${Number(concFlag.max_ratio_pct).toFixed(1)}%)</span>
-        ` : '';
+        let concMetaHtml = '';
+        if (!isOverConc && concFlag && concFlag.total_assets > 0) {
+            const remBudget = Number(concFlag.remaining_budget_jpy || 0);
+            const remShares = Number(concFlag.remaining_shares || 0);
+            const unitLabel = concFlag.unit_label || '株';
+            const remText = remBudget > 0
+                ? `あと約${formatNumber(remBudget, 0)}円${remShares > 0 ? ` / 約${formatNumber(remShares, 0)}${unitLabel}` : ''} 購入可能`
+                : '上限付近';
+            concMetaHtml = `
+                <span class="meta-strip-divider">|</span>
+                <span class="concentration-ratio-ok">【保有比率】 ${Number(concFlag.current_ratio_pct).toFixed(1)}% / 上限 ${Number(concFlag.max_ratio_pct).toFixed(1)}% (${escapeHtml(remText)})</span>
+            `;
+        }
 
         const anomalyBannerHtml = buildAnomalyContextBannerHtml(data.anomaly_context, true);
 

@@ -2620,3 +2620,92 @@ def test_anomaly_context_integration_in_llm_and_recommendations_issue403():
     from app import _get_current_month_anomaly_recommendation
     with patch("app._load_anomaly_rules_data", return_value={}):
         assert _get_current_month_anomaly_recommendation() == {}
+
+
+def test_remaining_budget_and_shares_issue404():
+    """Issue #404: _build_concentration_flag および /api/llm/diagnose における残り購入余力(金額・株数)算出検証"""
+    from app import _build_concentration_flag
+
+    # 1. 未保有 (mv=0) の場合でも余力が算出されること
+    f_unheld = _build_concentration_flag(0.0, 10_000_000.0, 3.0, unit_price_jpy=2000.0, asset_type="jp_stock")
+    assert f_unheld["is_over_limit"] is False
+    assert f_unheld["remaining_budget_jpy"] == 300_000
+    assert f_unheld["remaining_shares"] == 150
+
+    # 2. 保有中上限内 (21万円 / 1000万円 = 2.1% -> 残9万円 / 45株)
+    f_ok = _build_concentration_flag(210_000.0, 10_000_000.0, 3.0, unit_price_jpy=2000.0, asset_type="jp_stock")
+    assert f_ok["remaining_budget_jpy"] == 90_000
+    assert f_ok["remaining_shares"] == 45
+
+    # 3. 1株未満の余力 (残1000円, 単価2000円 -> 0株)
+    f_lt1 = _build_concentration_flag(299_000.0, 10_000_000.0, 3.0, unit_price_jpy=2000.0, asset_type="jp_stock")
+    assert f_lt1["remaining_budget_jpy"] == 1_000
+    assert f_lt1["remaining_shares"] == 0
+
+    # 4. 投資信託は株数換算を省略し 0 となること
+    f_it = _build_concentration_flag(100_000.0, 10_000_000.0, 3.0, unit_price_jpy=20_000.0, asset_type="investment_trust")
+    assert f_it["remaining_budget_jpy"] == 200_000
+    assert f_it["remaining_shares"] == 0
+
+    # 5. API経由: 未保有米国株 (200$ * 150円 = 30,000円, 残余力30万円 -> 10株)
+    mock_us = {"code": "AAPL", "name": "Apple", "asset_type": "us_stock", "price": "200"}
+    with patch("app.fetch_asset_data_smart_cached", return_value=(mock_us, True)), \
+         patch("app._enrich_stock_data", return_value=([mock_us], {})), \
+         patch("history_manager.get_summary_before", return_value={"total_market_value": 10_000_000}), \
+         patch("portfolio_manager.load_portfolio", return_value=[]), \
+         patch("scraper.get_exchange_rate", return_value=150.0), \
+         patch("app.policy_manager_instance.get_max_stock_allocation_pct", return_value=3.0), \
+         patch("app.llm_service_instance.diagnose_stock") as mock_diag:
+        mock_diag.return_value = {"error": False, "fit_level": "fit", "summary": "OK"}
+        res = client.post("/api/llm/diagnose", json={"code": "AAPL", "asset_type": "us_stock"})
+        assert res.status_code == 200
+        flag = res.json()["concentration_flag"]
+        assert flag["remaining_budget_jpy"] == 300_000
+        assert flag["remaining_shares"] == 10
+
+
+@patch("history_manager.save_snapshot")
+@patch("history_manager.get_summary_before", return_value=None)
+def test_portfolio_analysis_concentration_summary_issue404(mock_get_sum, mock_save_snap):
+    """Issue #404: GET /api/portfolio/analysis が口座横断合算の concentration_summary を返却すること"""
+    # 総評価額 1,000万円:
+    # - 8306: 特定20万 + NISA20万 = 40万 (4.0% -> 上限超過)
+    # - 9432: 25万 (2.5% -> 上限3.0%の80%=2.4%以上なので上限間近)
+    # - 7203: 935万...ではなく 7203(15万) + 8058(920万: 超過) の代わりに 100万ずつ他銘柄と仮定し簡潔構成
+    mock_all = [
+        {
+            "code": "8306", "name": "三菱UFJ", "asset_type": "jp_stock", "price": "2000", "currency": "JPY",
+            "industry": "銀行業", "annual_dividend": "80",
+            "holdings": [
+                {"account_type": "特定", "quantity": 100, "purchase_price": 1500},
+                {"account_type": "新NISA", "quantity": 100, "purchase_price": 1600}
+            ]
+        },
+        {
+            "code": "9432", "name": "NTT", "asset_type": "jp_stock", "price": "150", "currency": "JPY",
+            "industry": "情報・通信業", "annual_dividend": "5",
+            "holdings": [{"account_type": "新NISA", "quantity": 1667, "purchase_price": 140}]  # 250,050円
+        },
+        {
+            "code": "9999", "name": "テスト株", "asset_type": "jp_stock", "price": "1000", "currency": "JPY",
+            "industry": "サービス業", "annual_dividend": "30",
+            "holdings": [{"account_type": "特定", "quantity": 9350, "purchase_price": 900}]  # 9,350,000円
+        }
+    ]
+    # 合計約 10,000,050円: 9999(93.5%超過), 8306(4.0%超過), 9432(2.5%間近)
+    with patch("app._get_processed_asset_data", return_value=(mock_all, {})), \
+         patch("scraper.get_exchange_rate", return_value=150.0), \
+         patch("app.policy_manager_instance.get_max_stock_allocation_pct", return_value=3.0), \
+         patch("history_manager.get_reinvestment_pool_balance", return_value=0.0), \
+         patch("history_manager.get_realized_summary", return_value={}):
+        res = client.get("/api/portfolio/analysis")
+        assert res.status_code == 200
+        cs = res.json()["concentration_summary"]
+        assert cs["max_ratio_pct"] == 3.0
+        assert cs["total_holding_stocks"] == 3
+        over_codes = [s["code"] for s in cs["over_limit_stocks"]]
+        near_codes = [s["code"] for s in cs["near_limit_stocks"]]
+        assert "9999" in over_codes
+        assert "8306" in over_codes
+        assert "9432" in near_codes
+        assert "9432" not in over_codes

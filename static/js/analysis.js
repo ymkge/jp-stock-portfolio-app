@@ -1581,10 +1581,45 @@ document.addEventListener('DOMContentLoaded', () => {
             const top5Html = renderRiskMetric('銘柄集中度', '上位5銘柄占有率', 'top5', stats.top5_ratio, '%', 40);
             const hhiHtml = renderRiskMetric('分散の質(HHI)', 'HHI指数', 'hhi', stats.hhi, '', 1500);
 
+            let concSummaryHtml = '';
+            const concSum = (typeof fullAnalysisData !== 'undefined' && fullAnalysisData) ? fullAnalysisData.concentration_summary : null;
+            if (concSum) {
+                const maxPct = Number(concSum.max_ratio_pct || 3.0).toFixed(1);
+                const totalStocks = Number(concSum.total_holding_stocks || 0);
+                const overList = Array.isArray(concSum.over_limit_stocks) ? concSum.over_limit_stocks : [];
+                const nearList = Array.isArray(concSum.near_limit_stocks) ? concSum.near_limit_stocks : [];
+
+                const overHtml = overList.length > 0
+                    ? `<div class="conc-sum-group conc-over">
+                           <div class="conc-sum-title">🚨 上限超過 (${overList.length}銘柄 / 上限 ${maxPct}%):</div>
+                           <div class="conc-sum-chips">${overList.map(s => `<span class="conc-sum-chip chip-over">${escapeHtml(s.name)} <strong>${Number(s.current_ratio_pct).toFixed(1)}%</strong> (+${formatNumber(s.over_amount_jpy, 0)}円)</span>`).join('')}</div>
+                       </div>`
+                    : `<div class="conc-sum-ok">✅ すべての保有銘柄が上限 (${maxPct}%) 以内です</div>`;
+
+                const nearHtml = nearList.length > 0
+                    ? `<div class="conc-sum-group conc-near">
+                           <div class="conc-sum-title">⚠️ 上限間近 (${nearList.length}銘柄 / 上限80%到達):</div>
+                           <div class="conc-sum-chips">${nearList.map(s => `<span class="conc-sum-chip chip-near">${escapeHtml(s.name)} <strong>${Number(s.current_ratio_pct).toFixed(1)}%</strong> (残約${formatNumber(s.remaining_budget_jpy, 0)}円)</span>`).join('')}</div>
+                       </div>`
+                    : '';
+
+                concSummaryHtml = `
+                    <div class="analysis-concentration-summary">
+                        <div class="conc-sum-header">
+                            <span>📊 100銘柄分散進捗: <strong>${totalStocks}</strong> / 100銘柄</span>
+                            <span class="conc-sum-limit">設定上限: ${maxPct}% (全口座合算)</span>
+                        </div>
+                        ${overHtml}
+                        ${nearHtml}
+                    </div>
+                `;
+            }
+
             risk.innerHTML = `
                 <div class="dna-metrics-grid">
                     ${top5Html} ${hhiHtml}
                 </div>
+                ${concSummaryHtml}
             `;
         }
         if (personality) {

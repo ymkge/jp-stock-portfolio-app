@@ -8357,3 +8357,132 @@ body.dark-mode .anom-ctx-pill,
     color: #f8fafc;
     border-color: rgba(255, 255, 255, 0.22);
 }
+
+/* 残り購入余力 & 分析ページ集中リスクサマリ (#404) */
+.management-allocation-summary {
+    margin: 0 0 12px 0;
+    padding: 9px 12px;
+    border-radius: 8px;
+    font-size: 0.84rem;
+    line-height: 1.45;
+}
+
+.management-allocation-summary.is-ok {
+    background: rgba(16, 185, 129, 0.1);
+    border: 1px solid rgba(16, 185, 129, 0.32);
+    color: #065f46;
+}
+
+.management-allocation-summary.is-over {
+    background: rgba(239, 68, 68, 0.12);
+    border: 1px solid rgba(239, 68, 68, 0.38);
+    color: #991b1b;
+}
+
+.analysis-concentration-summary {
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px dashed rgba(148, 163, 184, 0.35);
+    font-size: 0.8rem;
+}
+
+.conc-sum-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 6px;
+    color: var(--text-color, #334155);
+}
+
+.conc-sum-limit {
+    font-size: 0.75rem;
+    opacity: 0.8;
+}
+
+.conc-sum-ok {
+    color: #047857;
+    font-weight: 600;
+    font-size: 0.78rem;
+}
+
+.conc-sum-group {
+    margin-top: 6px;
+}
+
+.conc-sum-title {
+    font-weight: 700;
+    font-size: 0.77rem;
+    margin-bottom: 4px;
+}
+
+.conc-over .conc-sum-title {
+    color: #b91c1c;
+}
+
+.conc-near .conc-sum-title {
+    color: #b45309;
+}
+
+.conc-sum-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+}
+
+.conc-sum-chip {
+    display: inline-block;
+    font-size: 0.73rem;
+    padding: 2px 7px;
+    border-radius: 6px;
+}
+
+.conc-sum-chip.chip-over {
+    background: rgba(239, 68, 68, 0.12);
+    color: #991b1b;
+    border: 1px solid rgba(239, 68, 68, 0.3);
+}
+
+.conc-sum-chip.chip-near {
+    background: rgba(245, 158, 11, 0.12);
+    color: #92400e;
+    border: 1px solid rgba(245, 158, 11, 0.3);
+}
+
+[data-theme="dark"] .management-allocation-summary.is-ok,
+body.dark-mode .management-allocation-summary.is-ok,
+.dark-mode .management-allocation-summary.is-ok {
+    color: #6ee7b7;
+}
+
+[data-theme="dark"] .management-allocation-summary.is-over,
+body.dark-mode .management-allocation-summary.is-over,
+.dark-mode .management-allocation-summary.is-over,
+[data-theme="dark"] .conc-over .conc-sum-title,
+body.dark-mode .conc-over .conc-sum-title,
+.dark-mode .conc-over .conc-sum-title,
+[data-theme="dark"] .conc-sum-chip.chip-over,
+body.dark-mode .conc-sum-chip.chip-over,
+.dark-mode .conc-sum-chip.chip-over {
+    color: #fca5a5;
+}
+
+[data-theme="dark"] .conc-sum-header,
+body.dark-mode .conc-sum-header,
+.dark-mode .conc-sum-header {
+    color: #e2e8f0;
+}
+
+[data-theme="dark"] .conc-sum-ok,
+body.dark-mode .conc-sum-ok,
+.dark-mode .conc-sum-ok {
+    color: #6ee7b7;
+}
+
+[data-theme="dark"] .conc-near .conc-sum-title,
+body.dark-mode .conc-near .conc-sum-title,
+.dark-mode .conc-near .conc-sum-title,
+[data-theme="dark"] .conc-sum-chip.chip-near,
+body.dark-mode .conc-sum-chip.chip-near,
+.dark-mode .conc-sum-chip.chip-near {
+    color: #fcd34d;
+}

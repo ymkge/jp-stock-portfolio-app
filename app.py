@@ -1878,7 +1878,8 @@ async def _get_processed_asset_data(request: Optional[Any] = None, force: bool =
         "us_count": us_count,
         "fetched_at": history_manager.get_now_jst().isoformat(),
         "market_indices": market_indices_results, # 指標データを追加
-        "circuit_breaker_triggered": is_throttled
+        "circuit_breaker_triggered": is_throttled,
+        "max_stock_allocation_pct": policy_manager_instance.get_max_stock_allocation_pct()
     }
 
     # 案件 #262: 未更新銘柄を抽出し、バックグラウンド取得を起動
@@ -2369,6 +2370,66 @@ async def get_portfolio_analysis(force: bool = False, cooldown_check: None = Dep
         candidate["rank"] = i
     # -------------------------------------------------------------------------
 
+    # --- 集中投資リスク・総資産上限超過/間近サマリー (Issue #404) ---
+    max_ratio_pct = policy_manager_instance.get_max_stock_allocation_pct()
+    grouped_conc = {}
+    for item in raw_holdings_list:
+        code = item.get("code")
+        if not code:
+            continue
+        mv = item.get("market_value")
+        qty = item.get("quantity") or 0
+        if code not in grouped_conc:
+            grouped_conc[code] = {
+                "code": code,
+                "name": item.get("name") or code,
+                "asset_type": item.get("asset_type", "jp_stock"),
+                "market_value": 0.0,
+                "quantity": 0.0
+            }
+        if isinstance(mv, (int, float)):
+            grouped_conc[code]["market_value"] += float(mv)
+        if isinstance(qty, (int, float)):
+            grouped_conc[code]["quantity"] += float(qty)
+
+    over_limit_stocks = []
+    near_limit_stocks = []
+    total_holding_stocks = 0
+    for g in grouped_conc.values():
+        if g["market_value"] > 0 or g["quantity"] > 0:
+            total_holding_stocks += 1
+        if total_mv > 0 and g["market_value"] > 0:
+            c_flag = _build_concentration_flag(g["market_value"], total_mv, max_ratio_pct, asset_type=g["asset_type"])
+            ratio = c_flag["current_ratio_pct"]
+            if c_flag["is_over_limit"]:
+                over_limit_stocks.append({
+                    "code": g["code"],
+                    "name": g["name"],
+                    "asset_type": g["asset_type"],
+                    "market_value": round(g["market_value"]),
+                    "current_ratio_pct": ratio,
+                    "over_amount_jpy": abs(c_flag["remaining_budget_jpy"])
+                })
+            elif ratio >= max_ratio_pct * 0.8:
+                near_limit_stocks.append({
+                    "code": g["code"],
+                    "name": g["name"],
+                    "asset_type": g["asset_type"],
+                    "market_value": round(g["market_value"]),
+                    "current_ratio_pct": ratio,
+                    "remaining_budget_jpy": max(0, c_flag["remaining_budget_jpy"])
+                })
+
+    over_limit_stocks.sort(key=lambda x: x["current_ratio_pct"], reverse=True)
+    near_limit_stocks.sort(key=lambda x: x["current_ratio_pct"], reverse=True)
+    concentration_summary = {
+        "max_ratio_pct": max_ratio_pct,
+        "total_holding_stocks": total_holding_stocks,
+        "over_limit_stocks": over_limit_stocks[:10],
+        "near_limit_stocks": near_limit_stocks[:10]
+    }
+    # -------------------------------------------------------------------------
+
     last_full_update_time = datetime.now()
     return {
         "holdings_list": holdings_list,
@@ -2380,6 +2441,7 @@ async def get_portfolio_analysis(force: bool = False, cooldown_check: None = Dep
         "total_annual_dividend": total_annual_dividend,
         "total_annual_dividend_after_tax": total_annual_dividend_after_tax,
         "summary_stats": summary_stats,
+        "concentration_summary": concentration_summary, # 追加 (#404)
         "daily_change_rankings": daily_change_rankings, # 追加 (#261)
         "monthly_change_rankings": monthly_change_rankings, # 追加 (#270)
         "profit_taking_candidates": profit_taking_candidates, # 追加 (#273)
@@ -2715,14 +2777,35 @@ def _get_current_month_anomaly_recommendation() -> Dict[str, Any]:
         return {}
 
 
+def _calc_unit_price_jpy(asset_data: Dict[str, Any], usd_jpy_rate: Optional[float] = None) -> float:
+    """現在株価を円建て単価に変換する (#404)。取得不能時は 0.0。"""
+    try:
+        raw_p = str(asset_data.get("price", "")).replace(",", "").strip()
+        if not raw_p or raw_p in ("N/A", "---", "--"):
+            return 0.0
+        p = float(raw_p)
+        if p <= 0:
+            return 0.0
+        is_usd = (asset_data.get("asset_type") == "us_stock" or asset_data.get("currency") == "USD")
+        if is_usd:
+            if usd_jpy_rate is None or usd_jpy_rate <= 0:
+                return 0.0
+            return p * float(usd_jpy_rate)
+        return p
+    except (ValueError, TypeError):
+        return 0.0
+
+
 def _build_concentration_flag(
     holding_market_value: float,
     total_assets: float,
-    max_ratio_pct: float
+    max_ratio_pct: float,
+    unit_price_jpy: float = 0.0,
+    asset_type: str = "jp_stock"
 ) -> Dict[str, Any]:
     """
-    保有銘柄評価額の総資産比率および設定上限超過フラグを構築する (#399)。
-    total_assets <= 0 または holding_market_value <= 0 の場合はゼロ除算および誤超過判定を防ぐためスキップ扱いとする。
+    保有銘柄評価額の総資産比率、設定上限超過フラグ、および残り購入余力（金額・株数）を構築する (#399, #404)。
+    total_assets <= 0 の場合はゼロ除算および誤超過判定を防ぐためスキップ扱いとする。
     """
     try:
         mv = float(holding_market_value or 0.0)
@@ -2736,21 +2819,50 @@ def _build_concentration_flag(
         max_pct = float(max_ratio_pct or 3.0)
     except (ValueError, TypeError):
         max_pct = 3.0
+    try:
+        unit_p = float(unit_price_jpy or 0.0)
+    except (ValueError, TypeError):
+        unit_p = 0.0
 
-    if mv <= 0 or tot <= 0:
+    unit_label = "口" if asset_type == "investment_trust" else "株"
+
+    if tot <= 0:
         return {
             "is_over_limit": False,
             "current_ratio_pct": 0.0,
             "max_ratio_pct": round(max_pct, 1),
             "holding_market_value": round(max(0.0, mv)),
-            "total_assets": round(max(0.0, tot)),
+            "total_assets": 0,
+            "max_allowed_value": 0,
+            "remaining_budget_jpy": 0,
+            "remaining_shares": 0,
+            "unit_label": unit_label,
+            "warning_message": ""
+        }
+
+    max_allowed_value = tot * (max_pct / 100.0)
+    remaining_budget_jpy = round(max_allowed_value - max(0.0, mv))
+
+    if mv <= 0:
+        rem_shares = int(remaining_budget_jpy // unit_p) if (asset_type != "investment_trust" and unit_p > 0 and remaining_budget_jpy > 0) else 0
+        return {
+            "is_over_limit": False,
+            "current_ratio_pct": 0.0,
+            "max_ratio_pct": round(max_pct, 1),
+            "holding_market_value": 0,
+            "total_assets": round(tot),
+            "max_allowed_value": round(max_allowed_value),
+            "remaining_budget_jpy": remaining_budget_jpy,
+            "remaining_shares": rem_shares,
+            "unit_label": unit_label,
             "warning_message": ""
         }
 
     current_ratio_pct = round((mv / tot) * 100.0, 2)
     is_over_limit = current_ratio_pct > max_pct
+    rem_shares = int(remaining_budget_jpy // unit_p) if (asset_type != "investment_trust" and not is_over_limit and unit_p > 0 and remaining_budget_jpy > 0) else 0
     warning_message = (
-        f"⚠️ 保有比率 {current_ratio_pct:.1f}% (上限 {max_pct:.1f}% 超過) — 買いすぎ注意"
+        f"⚠️ 保有比率 {current_ratio_pct:.1f}% (上限 {max_pct:.1f}% 超過 / +{abs(remaining_budget_jpy):,}円) — 買いすぎ注意"
         if is_over_limit
         else ""
     )
@@ -2761,6 +2873,10 @@ def _build_concentration_flag(
         "max_ratio_pct": round(max_pct, 1),
         "holding_market_value": round(mv),
         "total_assets": round(tot),
+        "max_allowed_value": round(max_allowed_value),
+        "remaining_budget_jpy": remaining_budget_jpy,
+        "remaining_shares": rem_shares,
+        "unit_label": unit_label,
         "warning_message": warning_message
     }
 
@@ -2864,21 +2980,29 @@ async def diagnose_stock_with_llm(req: LLMDiagnoseRequest):
             total_assets = 0.0
 
         holding_mv = 0.0
+        usd_jpy_rate = None
+        is_usd_asset = (asset_type == "us_stock" or stock_data.get("currency") == "USD")
         try:
             portfolio_list = portfolio_manager.load_portfolio() or []
             matched_pf = next((p for p in portfolio_list if str(p.get("code")) == str(code)), None)
             holdings = matched_pf.get("holdings", []) if isinstance(matched_pf, dict) else []
+            if is_usd_asset and (holdings or total_assets > 0):
+                usd_jpy_rate = await _get_usd_jpy_rate_safe()
             if holdings:
-                usd_jpy_rate = None
-                if asset_type == "us_stock" or stock_data.get("currency") == "USD":
-                    usd_jpy_rate = await _get_usd_jpy_rate_safe()
                 calc_mv = _calc_asset_holding_market_value_jpy(stock_data, holdings, usd_jpy_rate)
                 holding_mv = calc_mv if calc_mv is not None else 0.0
         except Exception as ce:
             logger.warning(f"Failed to compute holding market value for {code}: {ce}")
             holding_mv = 0.0
 
-        concentration_flag = _build_concentration_flag(holding_mv, total_assets, max_ratio_pct)
+        unit_price_jpy = _calc_unit_price_jpy(stock_data, usd_jpy_rate)
+        concentration_flag = _build_concentration_flag(
+            holding_mv,
+            total_assets,
+            max_ratio_pct,
+            unit_price_jpy=unit_price_jpy,
+            asset_type=asset_type
+        )
         anomaly_context = _get_current_month_anomaly_recommendation()
 
         # LLM診断サービス呼び出し (forceフラグ、集中投資フラグ、アノマリーコンテキストを引き渡し)
@@ -4016,7 +4140,14 @@ async def get_filtered_recommendations(req: FilteredRecommendationRequest):
             else:
                 item["dividend_contribution"] = 0.0
 
-            c_flag = _build_concentration_flag(item.get("holding_market_value", 0.0), total_mv, max_ratio_pct)
+            unit_p = _calc_unit_price_jpy(item, usd_jpy_rate)
+            c_flag = _build_concentration_flag(
+                item.get("holding_market_value", 0.0),
+                total_mv,
+                max_ratio_pct,
+                unit_price_jpy=unit_p,
+                asset_type=item.get("asset_type", "jp_stock")
+            )
             item["portfolio_weight_pct"] = c_flag["current_ratio_pct"]
             item["is_over_limit"] = c_flag["is_over_limit"]
             item["concentration_flag"] = c_flag

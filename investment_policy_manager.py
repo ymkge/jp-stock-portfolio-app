@@ -109,11 +109,12 @@ DEFAULT_POLICY_PROMPT = """# 役割とミッション
 DEFAULT_CONFIG: Dict[str, Any] = {
     "selected_model": "gemini-flash-latest",
     "policy_prompt": DEFAULT_POLICY_PROMPT,
-    "max_stock_allocation_pct": 3.0
+    "max_stock_allocation_pct": 3.0,
+    "max_sector_allocation_pct": 15.0
 }
 
-def _normalize_max_allocation_pct(val: Any, default: float = 3.0) -> float:
-    """1銘柄あたりの総資産上限比率(%)を 0.5〜5.0 の有限数値に正規化する (#399)"""
+def _normalize_pct_range(val: Any, min_val: float, max_val: float, default: float) -> float:
+    """パーセント設定値を指定範囲の有限数値に正規化する (#399, #405)"""
     if isinstance(val, bool) or val is None:
         return default
     try:
@@ -122,7 +123,15 @@ def _normalize_max_allocation_pct(val: Any, default: float = 3.0) -> float:
         return default
     if not math.isfinite(f):
         return default
-    return round(max(0.5, min(5.0, f)), 1)
+    return round(max(min_val, min(max_val, f)), 1)
+
+def _normalize_max_allocation_pct(val: Any, default: float = 3.0) -> float:
+    """1銘柄あたりの総資産上限比率(%)を 0.5〜5.0 の有限数値に正規化する (#399)"""
+    return _normalize_pct_range(val, 0.5, 5.0, default)
+
+def _normalize_max_sector_allocation_pct(val: Any, default: float = 15.0) -> float:
+    """1業種あたりの総資産上限比率(%)を 5.0〜40.0 の有限数値に正規化する (#405)"""
+    return _normalize_pct_range(val, 5.0, 40.0, default)
 
 class InvestmentPolicyManager:
     """
@@ -208,7 +217,8 @@ class InvestmentPolicyManager:
         api_key: Optional[str] = None,
         selected_model: Optional[str] = None,
         policy_prompt: Optional[str] = None,
-        max_stock_allocation_pct: Optional[float] = None
+        max_stock_allocation_pct: Optional[float] = None,
+        max_sector_allocation_pct: Optional[float] = None
     ) -> Dict[str, Any]:
         with self._thread_lock:
             current = self.load_config()
@@ -224,6 +234,11 @@ class InvestmentPolicyManager:
                 current["max_stock_allocation_pct"] = _normalize_max_allocation_pct(
                     max_stock_allocation_pct,
                     default=current.get("max_stock_allocation_pct", 3.0)
+                )
+            if max_sector_allocation_pct is not None:
+                current["max_sector_allocation_pct"] = _normalize_max_sector_allocation_pct(
+                    max_sector_allocation_pct,
+                    default=current.get("max_sector_allocation_pct", 15.0)
                 )
             
             self._save_data_internal(current)
@@ -265,13 +280,19 @@ class InvestmentPolicyManager:
             "is_using_env_key": has_env_key,
             "selected_model": config.get("selected_model", "gemini-flash-latest"),
             "policy_prompt": config.get("policy_prompt", DEFAULT_POLICY_PROMPT),
-            "max_stock_allocation_pct": self.get_max_stock_allocation_pct()
+            "max_stock_allocation_pct": self.get_max_stock_allocation_pct(),
+            "max_sector_allocation_pct": self.get_max_sector_allocation_pct()
         }
 
     def get_max_stock_allocation_pct(self) -> float:
         """1銘柄あたりの総資産上限比率(%) (デフォルト: 3.0, 範囲: 0.5〜5.0) を安全に取得"""
         config = self.load_config()
         return _normalize_max_allocation_pct(config.get("max_stock_allocation_pct"), default=3.0)
+
+    def get_max_sector_allocation_pct(self) -> float:
+        """1業種あたりの総資産上限比率(%) (デフォルト: 15.0, 範囲: 5.0〜40.0) を安全に取得"""
+        config = self.load_config()
+        return _normalize_max_sector_allocation_pct(config.get("max_sector_allocation_pct"), default=15.0)
 
     def get_selected_model(self) -> str:
         """設定されたGeminiモデル（デフォルト: gemini-flash-latest）を取得"""

@@ -8486,3 +8486,144 @@ body.dark-mode .conc-sum-chip.chip-near,
 .dark-mode .conc-sum-chip.chip-near {
     color: #fcd34d;
 }
+
+/* 業種集中アラート & 再投資セクターナビ (#405) */
+.sector-alert-banner {
+    margin: 6px 0 4px 0;
+    padding: 8px 12px;
+    border-radius: 8px;
+    font-size: 0.83rem;
+    line-height: 1.4;
+}
+
+.sector-alert-banner.is-over {
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    border-left: 4px solid #d97706;
+    color: #92400e;
+}
+
+.sector-alert-banner.is-near {
+    background: rgba(251, 191, 36, 0.1);
+    border: 1px solid rgba(251, 191, 36, 0.35);
+    border-left: 4px solid #f59e0b;
+    color: #92400e;
+}
+
+.rec-mini-badge.badge-sector-over {
+    background: rgba(245, 158, 11, 0.15);
+    color: #b45309;
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    font-weight: 700;
+}
+
+.rec-mini-badge.badge-sector-low {
+    background: rgba(16, 185, 129, 0.12);
+    color: #047857;
+    border: 1px solid rgba(16, 185, 129, 0.35);
+    font-weight: 600;
+}
+
+.pool-sector-nav-container {
+    margin-bottom: 16px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: rgba(16, 185, 129, 0.06);
+    border: 1px solid rgba(16, 185, 129, 0.25);
+    font-size: 0.82rem;
+}
+
+.pool-sec-empty {
+    color: var(--text-muted, #64748b);
+    font-size: 0.8rem;
+}
+
+.pool-sec-alert-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 8px;
+}
+
+.pool-sec-label-warn {
+    font-weight: 700;
+    color: #b91c1c;
+}
+
+.pool-sec-chip-over {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: rgba(239, 68, 68, 0.12);
+    color: #991b1b;
+    border: 1px solid rgba(239, 68, 68, 0.3);
+    font-size: 0.76rem;
+}
+
+.pool-sec-label-ok {
+    font-weight: 700;
+    color: #065f46;
+    margin-bottom: 6px;
+}
+
+.pool-sec-chips-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.pool-sec-nav-btn {
+    padding: 4px 10px;
+    border-radius: 9999px;
+    background: #ffffff;
+    color: #047857;
+    border: 1px solid rgba(16, 185, 129, 0.45);
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.pool-sec-nav-btn:hover {
+    background: rgba(16, 185, 129, 0.14);
+    transform: translateY(-1px);
+}
+
+[data-theme="dark"] .sector-alert-banner.is-over,
+body.dark-mode .sector-alert-banner.is-over,
+.dark-mode .sector-alert-banner.is-over,
+[data-theme="dark"] .sector-alert-banner.is-near,
+body.dark-mode .sector-alert-banner.is-near,
+.dark-mode .sector-alert-banner.is-near,
+[data-theme="dark"] .rec-mini-badge.badge-sector-over,
+body.dark-mode .rec-mini-badge.badge-sector-over,
+.dark-mode .rec-mini-badge.badge-sector-over {
+    color: #fcd34d;
+}
+
+[data-theme="dark"] .rec-mini-badge.badge-sector-low,
+body.dark-mode .rec-mini-badge.badge-sector-low,
+.dark-mode .rec-mini-badge.badge-sector-low,
+[data-theme="dark"] .pool-sec-label-ok,
+body.dark-mode .pool-sec-label-ok,
+.dark-mode .pool-sec-label-ok {
+    color: #6ee7b7;
+}
+
+[data-theme="dark"] .pool-sec-label-warn,
+body.dark-mode .pool-sec-label-warn,
+.dark-mode .pool-sec-label-warn,
+[data-theme="dark"] .pool-sec-chip-over,
+body.dark-mode .pool-sec-chip-over,
+.dark-mode .pool-sec-chip-over {
+    color: #fca5a5;
+}
+
+[data-theme="dark"] .pool-sec-nav-btn,
+body.dark-mode .pool-sec-nav-btn,
+.dark-mode .pool-sec-nav-btn {
+    background: rgba(30, 41, 59, 0.9);
+    color: #6ee7b7;
+    border-color: rgba(52, 211, 153, 0.4);
+}

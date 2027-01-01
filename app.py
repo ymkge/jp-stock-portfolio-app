@@ -1879,7 +1879,8 @@ async def _get_processed_asset_data(request: Optional[Any] = None, force: bool =
         "fetched_at": history_manager.get_now_jst().isoformat(),
         "market_indices": market_indices_results, # 指標データを追加
         "circuit_breaker_triggered": is_throttled,
-        "max_stock_allocation_pct": policy_manager_instance.get_max_stock_allocation_pct()
+        "max_stock_allocation_pct": policy_manager_instance.get_max_stock_allocation_pct(),
+        "max_sector_allocation_pct": policy_manager_instance.get_max_sector_allocation_pct()
     }
 
     # 案件 #262: 未更新銘柄を抽出し、バックグラウンド取得を起動
@@ -2675,6 +2676,7 @@ class InvestmentPolicySaveRequest(BaseModel):
     selected_model: Optional[str] = None
     policy_prompt: Optional[str] = None
     max_stock_allocation_pct: Optional[float] = None
+    max_sector_allocation_pct: Optional[float] = None
     reset: bool = False
 
 class LLMDiagnoseRequest(BaseModel):
@@ -2705,7 +2707,8 @@ async def save_investment_policy(req: InvestmentPolicySaveRequest):
                 api_key=req.api_key,
                 selected_model=req.selected_model,
                 policy_prompt=req.policy_prompt,
-                max_stock_allocation_pct=req.max_stock_allocation_pct
+                max_stock_allocation_pct=req.max_stock_allocation_pct,
+                max_sector_allocation_pct=req.max_sector_allocation_pct
             )
         # 投資方針更新成功時にLLMキャッシュを一括破棄
         llm_service_instance.clear_cache()
@@ -2794,6 +2797,77 @@ def _calc_unit_price_jpy(asset_data: Dict[str, Any], usd_jpy_rate: Optional[floa
         return p
     except (ValueError, TypeError):
         return 0.0
+
+
+def _resolve_asset_sector(asset_data: Dict[str, Any]) -> str:
+    """銘柄データから業種（セクター）名を正規化抽出する (#405)"""
+    asset_type = asset_data.get("asset_type", "jp_stock")
+    if asset_type == "investment_trust":
+        return "投資信託"
+    ind = str(asset_data.get("industry") or "").strip()
+    if ind and ind not in ("N/A", "--", "-"):
+        return ind
+    if asset_type == "us_stock":
+        return "米国株式"
+    return "未分類"
+
+
+def _build_sector_concentration_flag(
+    sector_name: str,
+    sector_market_value: float,
+    total_assets: float,
+    max_sector_pct: float
+) -> Dict[str, Any]:
+    """
+    業種（セクター）別の総資産比率および設定上限超過フラグを構築する (#405)。
+    total_assets <= 0、sector_market_value <= 0、または未分類セクター時は誤判定防止のため非超過とする。
+    """
+    try:
+        mv = float(sector_market_value or 0.0)
+    except (ValueError, TypeError):
+        mv = 0.0
+    try:
+        tot = float(total_assets or 0.0)
+    except (ValueError, TypeError):
+        tot = 0.0
+    try:
+        max_pct = float(max_sector_pct or 15.0)
+    except (ValueError, TypeError):
+        max_pct = 15.0
+
+    sec_label = str(sector_name or "未分類")
+    if tot <= 0 or mv <= 0 or sec_label in ("", "未分類", "その他"):
+        return {
+            "sector_name": sec_label,
+            "is_over_limit": False,
+            "is_near_limit": False,
+            "current_ratio_pct": 0.0,
+            "max_ratio_pct": round(max_pct, 1),
+            "sector_market_value": round(max(0.0, mv)),
+            "remaining_budget_jpy": round(max(0.0, tot * (max_pct / 100.0) - max(0.0, mv))) if tot > 0 else 0,
+            "warning_message": ""
+        }
+
+    current_ratio_pct = round((mv / tot) * 100.0, 2)
+    is_over_limit = current_ratio_pct > max_pct
+    is_near_limit = (not is_over_limit) and (current_ratio_pct >= max_pct * 0.8)
+    remaining_budget_jpy = round(tot * (max_pct / 100.0) - mv)
+    warning_message = (
+        f"⚠️ 業種集中注意（{sec_label}: 現在 {current_ratio_pct:.1f}% / 上限 {max_pct:.1f}% 超過）"
+        if is_over_limit
+        else (f"🟡 業種上限接近（{sec_label}: 現在 {current_ratio_pct:.1f}% / 上限 {max_pct:.1f}%）" if is_near_limit else "")
+    )
+
+    return {
+        "sector_name": sec_label,
+        "is_over_limit": is_over_limit,
+        "is_near_limit": is_near_limit,
+        "current_ratio_pct": current_ratio_pct,
+        "max_ratio_pct": round(max_pct, 1),
+        "sector_market_value": round(mv),
+        "remaining_budget_jpy": remaining_budget_jpy,
+        "warning_message": warning_message
+    }
 
 
 def _build_concentration_flag(
@@ -2971,8 +3045,9 @@ async def diagnose_stock_with_llm(req: LLMDiagnoseRequest):
         except Exception as pe:
             logger.warning(f"Failed to fetch portfolio summary for {code}: {pe}")
 
-        # 集中投資上限超過フラグの算出 (#399)
+        # 集中投資上限超過フラグ・業種集中フラグの算出 (#399, #405)
         max_ratio_pct = policy_manager_instance.get_max_stock_allocation_pct()
+        max_sector_pct = policy_manager_instance.get_max_sector_allocation_pct()
         total_assets = 0.0
         try:
             total_assets = float(portfolio_summary.get("total_market_value") or 0.0)
@@ -2980,19 +3055,45 @@ async def diagnose_stock_with_llm(req: LLMDiagnoseRequest):
             total_assets = 0.0
 
         holding_mv = 0.0
+        sector_mv = 0.0
+        target_sector = _resolve_asset_sector(stock_data)
         usd_jpy_rate = None
         is_usd_asset = (asset_type == "us_stock" or stock_data.get("currency") == "USD")
+        portfolio_list = []
         try:
             portfolio_list = portfolio_manager.load_portfolio() or []
             matched_pf = next((p for p in portfolio_list if str(p.get("code")) == str(code)), None)
             holdings = matched_pf.get("holdings", []) if isinstance(matched_pf, dict) else []
-            if is_usd_asset and (holdings or total_assets > 0):
+
+            has_any_us_holding = is_usd_asset or any(
+                (p.get("asset_type") == "us_stock") and p.get("holdings")
+                for p in portfolio_list
+            )
+            if has_any_us_holding and (holdings or total_assets > 0):
                 usd_jpy_rate = await _get_usd_jpy_rate_safe()
             if holdings:
                 calc_mv = _calc_asset_holding_market_value_jpy(stock_data, holdings, usd_jpy_rate)
                 holding_mv = calc_mv if calc_mv is not None else 0.0
+                sector_mv += holding_mv
+
+            # DBキャッシュから同一セクターの他銘柄保有評価額を外部通信なしで合算 (#405)
+            if total_assets > 0 and target_sector not in ("", "未分類", "その他") and len(portfolio_list) > 0:
+                db_cache_map = history_manager.get_latest_daily_data_all() or {}
+                for pf_item in portfolio_list:
+                    pf_code = str(pf_item.get("code", ""))
+                    if not pf_code or pf_code == str(code):
+                        continue  # 対象銘柄自身は最新 stock_data で計上済みのため二重計上防止
+                    pf_holdings = pf_item.get("holdings", [])
+                    if not pf_holdings:
+                        continue
+                    cached_info = db_cache_map.get(pf_code) or {}
+                    merged_info = {**cached_info, **pf_item}
+                    if _resolve_asset_sector(merged_info) == target_sector:
+                        mv_other = _calc_asset_holding_market_value_jpy(merged_info, pf_holdings, usd_jpy_rate)
+                        if mv_other is not None and mv_other > 0:
+                            sector_mv += mv_other
         except Exception as ce:
-            logger.warning(f"Failed to compute holding market value for {code}: {ce}")
+            logger.warning(f"Failed to compute holding/sector market value for {code}: {ce}")
             holding_mv = 0.0
 
         unit_price_jpy = _calc_unit_price_jpy(stock_data, usd_jpy_rate)
@@ -3003,19 +3104,28 @@ async def diagnose_stock_with_llm(req: LLMDiagnoseRequest):
             unit_price_jpy=unit_price_jpy,
             asset_type=asset_type
         )
+        effective_total_for_sector = max(total_assets, sector_mv) if total_assets > 0 else 0.0
+        sector_concentration_flag = _build_sector_concentration_flag(
+            target_sector,
+            sector_mv,
+            effective_total_for_sector,
+            max_sector_pct
+        )
         anomaly_context = _get_current_month_anomaly_recommendation()
 
-        # LLM診断サービス呼び出し (forceフラグ、集中投資フラグ、アノマリーコンテキストを引き渡し)
+        # LLM診断サービス呼び出し (forceフラグ、集中投資フラグ、業種集中フラグ、アノマリーコンテキストを引き渡し)
         res = llm_service_instance.diagnose_stock(
             stock_data,
             portfolio_summary,
             force=req.force,
             concentration_flag=concentration_flag,
-            anomaly_context=anomaly_context
+            anomaly_context=anomaly_context,
+            sector_concentration_flag=sector_concentration_flag
         )
-        # キャッシュヒット時も含め、常に最新の保有比率・上限超過フラグおよびアノマリーコンテキストを返却する (#399, #403)
+        # キャッシュヒット時も含め、常に最新の保有比率・業種比率フラグおよびアノマリーコンテキストを返却する (#399, #403, #405)
         if isinstance(res, dict) and not res.get("error"):
             res["concentration_flag"] = concentration_flag
+            res["sector_concentration_flag"] = sector_concentration_flag
             if anomaly_context:
                 res["anomaly_context"] = anomaly_context
         return res
@@ -4110,9 +4220,10 @@ async def get_filtered_recommendations(req: FilteredRecommendationRequest):
             if has_us_holding:
                 usd_jpy_rate = await _get_usd_jpy_rate_safe()
 
-        # ポートフォリオ全体の年間配当総額・総評価額(円)を集計し、各銘柄の配当構成比・保有評価額・総資産比率を算出 (#316, #399)
+        # ポートフォリオ全体の年間配当総額・総評価額(円)・業種別評価額を集計 (#316, #399, #405)
         total_annual_div = 0.0
         total_mv = 0.0
+        sector_mv_map: Dict[str, float] = {}
         for item in all_data:
             holdings = item.get("holdings", [])
             qty = 0.0
@@ -4133,7 +4244,13 @@ async def get_filtered_recommendations(req: FilteredRecommendationRequest):
             item["holding_market_value"] = mv if mv is not None else 0.0
             total_mv += item["holding_market_value"]
 
+            sec_name = _resolve_asset_sector(item)
+            item["sector_name"] = sec_name
+            if item["holding_market_value"] > 0:
+                sector_mv_map[sec_name] = sector_mv_map.get(sec_name, 0.0) + item["holding_market_value"]
+
         max_ratio_pct = policy_manager_instance.get_max_stock_allocation_pct()
+        max_sector_pct = policy_manager_instance.get_max_sector_allocation_pct()
         for item in all_data:
             if total_annual_div > 0 and item.get("est_annual_div_total", 0) > 0:
                 item["dividend_contribution"] = round((item["est_annual_div_total"] / total_annual_div) * 100, 2)
@@ -4151,6 +4268,17 @@ async def get_filtered_recommendations(req: FilteredRecommendationRequest):
             item["portfolio_weight_pct"] = c_flag["current_ratio_pct"]
             item["is_over_limit"] = c_flag["is_over_limit"]
             item["concentration_flag"] = c_flag
+
+            sec_name = item.get("sector_name", "未分類")
+            sec_flag = _build_sector_concentration_flag(
+                sec_name,
+                sector_mv_map.get(sec_name, 0.0),
+                total_mv,
+                max_sector_pct
+            )
+            item["sector_weight_pct"] = sec_flag["current_ratio_pct"]
+            item["is_sector_over_limit"] = sec_flag["is_over_limit"]
+            item["sector_concentration_flag"] = sec_flag
 
         target_assets = [a for a in all_data if str(a.get("code")) in req.filtered_codes]
 
@@ -4196,10 +4324,11 @@ async def get_filtered_recommendations(req: FilteredRecommendationRequest):
             except (ValueError, TypeError):
                 is_pbr_fair = 1
 
-            # 4. 配当比率・総資産上限比率の考慮 (配当15%以上または総資産上限超過銘柄は過度な集中を抑制)
+            # 4. 配当比率・総資産上限比率・業種上限比率の考慮 (過度な集中を抑制)
             div_contrib = asset.get("dividend_contribution", 0.0) or 0.0
             is_over_limit = bool(asset.get("is_over_limit", False))
-            not_overconcentrated = 0 if (div_contrib >= 15.0 or is_over_limit) else 1
+            is_sector_over = bool(asset.get("is_sector_over_limit", False))
+            not_overconcentrated = 0 if (div_contrib >= 15.0 or is_over_limit or is_sector_over) else 1
 
             # 5. シグナルレベル & 総合スコア
             sig_level = 0
@@ -4227,10 +4356,11 @@ async def get_filtered_recommendations(req: FilteredRecommendationRequest):
             usd_jpy_rate_detail=usd_jpy_detail,
             force=req.force,
             max_stock_allocation_pct=max_ratio_pct,
-            anomaly_context=anomaly_context
+            anomaly_context=anomaly_context,
+            max_sector_allocation_pct=max_sector_pct
         )
 
-        # 各推薦銘柄に集計済み情報 (dividend_contribution, holding_quantity, concentration_flag等) を直接マージ (#316, #399)
+        # 各推薦銘柄に集計済み情報 (dividend_contribution, holding_quantity, concentration_flag, sector_concentration_flag等) を直接マージ (#316, #399, #405)
         if isinstance(res, dict) and "recommendations" in res:
             asset_map = {str(a.get("code")): a for a in all_data}
             for rec in res.get("recommendations", []):
@@ -4244,6 +4374,10 @@ async def get_filtered_recommendations(req: FilteredRecommendationRequest):
                 rec["concentration_flag"] = matched.get(
                     "concentration_flag",
                     _build_concentration_flag(0.0, total_mv, max_ratio_pct)
+                )
+                rec["sector_concentration_flag"] = matched.get(
+                    "sector_concentration_flag",
+                    _build_sector_concentration_flag(str(rec.get("industry") or "未分類"), 0.0, total_mv, max_sector_pct)
                 )
         if isinstance(res, dict) and not res.get("error") and anomaly_context:
             res["anomaly_context"] = anomaly_context

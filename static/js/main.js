@@ -1959,6 +1959,150 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    function renderPoolSectorNavigation() {
+        const container = document.getElementById('pool-sector-nav-container');
+        if (!container) return;
+
+        if (!Array.isArray(allAssetsData) || allAssetsData.length === 0) {
+            container.classList.remove('hidden');
+            container.innerHTML = '<div class="pool-sec-empty">🧭 再投資セクターナビ: 資産データの読み込み完了後に分散候補セクターが表示されます。</div>';
+            return;
+        }
+
+        const maxSectorPct = (latestMetadata && typeof latestMetadata.max_sector_allocation_pct === 'number')
+            ? latestMetadata.max_sector_allocation_pct
+            : 15.0;
+
+        let usdJpy = 150.0;
+        if (latestMetadata && Array.isArray(latestMetadata.market_indices)) {
+            const fx = latestMetadata.market_indices.find(i => i.code === 'USDJPY=X');
+            if (fx && fx.price && !isNaN(parseFloat(String(fx.price).replace(/,/g, '')))) {
+                usdJpy = parseFloat(String(fx.price).replace(/,/g, ''));
+            }
+        }
+
+        const resolveSector = (a) => {
+            if (a.asset_type === 'investment_trust') return { name: '投資信託', tab: 'investment_trust' };
+            const ind = String(a.industry || '').trim();
+            if (a.asset_type === 'us_stock') {
+                return { name: (ind && ind !== 'N/A' && ind !== '--' && ind !== '-') ? ind : '米国株式', tab: 'us_stock' };
+            }
+            return { name: (ind && ind !== 'N/A' && ind !== '--' && ind !== '-') ? ind : '未分類', tab: 'jp_stock' };
+        };
+
+        let totalPortfolioMv = 0;
+        const sectorStats = {}; // { name: { name, tab, mv, candidateCount, bestYield, hasBuySignal } }
+
+        allAssetsData.forEach(a => {
+            const sec = resolveSector(a);
+            if (sec.name === '未分類' || sec.name === 'その他') return;
+
+            if (!sectorStats[sec.name]) {
+                sectorStats[sec.name] = {
+                    name: sec.name,
+                    tab: sec.tab,
+                    mv: 0,
+                    candidateCount: 0,
+                    bestYield: 0,
+                    hasBuySignal: false
+                };
+            }
+            const st = sectorStats[sec.name];
+
+            // 保有評価額
+            if (Array.isArray(a.holdings) && a.holdings.length > 0) {
+                const rawP = parseFloat(String(a.price || '').replace(/,/g, ''));
+                if (!isNaN(rawP) && rawP > 0) {
+                    const isUsd = (a.asset_type === 'us_stock' || a.currency === 'USD');
+                    const unitP = isUsd ? rawP * usdJpy : rawP;
+                    const qty = a.holdings.reduce((acc, h) => acc + (parseFloat(h.quantity) || 0), 0);
+                    const mv = unitP * qty;
+                    if (mv > 0) {
+                        st.mv += mv;
+                        totalPortfolioMv += mv;
+                    }
+                }
+            }
+
+            // 監視リスト内の有望候補指標 (利回り・購入シグナル)
+            const rawY = parseFloat(String(a.dividend_yield || a.yield || '0').replace('%', '').replace(/,/g, ''));
+            if (!isNaN(rawY) && rawY > 0) {
+                if (rawY > st.bestYield) st.bestYield = rawY;
+                if (rawY >= 3.0) st.candidateCount += 1;
+            }
+            if (a.buy_signal && a.buy_signal.level >= 1) {
+                st.hasBuySignal = true;
+            }
+        });
+
+        const sectorList = Object.values(sectorStats).map(st => {
+            const ratio = totalPortfolioMv > 0 ? (st.mv / totalPortfolioMv) * 100.0 : 0.0;
+            return { ...st, ratio };
+        });
+
+        const overSectors = sectorList
+            .filter(s => totalPortfolioMv > 0 && s.ratio > maxSectorPct)
+            .sort((a, b) => b.ratio - a.ratio);
+
+        const targetSectors = sectorList
+            .filter(s => s.ratio < maxSectorPct * 0.5 && (s.candidateCount > 0 || s.hasBuySignal || s.bestYield >= 2.5))
+            .sort((a, b) => {
+                // 未保有・低比率かつ購入シグナル・高利回り候補があるセクターを優先
+                const scoreA = (a.hasBuySignal ? 100 : 0) + a.bestYield * 5 - a.ratio * 3;
+                const scoreB = (b.hasBuySignal ? 100 : 0) + b.bestYield * 5 - b.ratio * 3;
+                return scoreB - scoreA;
+            })
+            .slice(0, 5);
+
+        if (overSectors.length === 0 && targetSectors.length === 0) {
+            container.classList.add('hidden');
+            container.innerHTML = '';
+            return;
+        }
+
+        const overHtml = overSectors.length > 0 ? `
+            <div class="pool-sec-alert-row">
+                <span class="pool-sec-label-warn">🚨 業種上限超過 (上限 ${maxSectorPct.toFixed(1)}%):</span>
+                ${overSectors.map(s => `<span class="pool-sec-chip-over">${escapeHtml(s.name)} <strong>${s.ratio.toFixed(1)}%</strong></span>`).join('')}
+            </div>
+        ` : '';
+
+        const targetsHtml = targetSectors.length > 0 ? `
+            <div class="pool-sec-targets-row">
+                <div class="pool-sec-label-ok">🧭 分散効果の高い低比率セクター（クリックで一覧へ絞込）:</div>
+                <div class="pool-sec-chips-wrap">
+                    ${targetSectors.map(s => `
+                        <button type="button" class="pool-sec-nav-btn" data-sector="${escapeHtml(s.name)}" data-tab="${escapeHtml(s.tab)}" title="クリックして${escapeHtml(s.name)}の監視銘柄を表示">
+                            🌿 ${escapeHtml(s.name)} <small>(現${s.ratio.toFixed(1)}%${s.bestYield > 0 ? ` / 最高${s.bestYield.toFixed(1)}%` : ''}${s.hasBuySignal ? ' 🔥' : ''})</small>
+                        </button>
+                    `).join('')}
+                </div>
+            </div>
+        ` : '';
+
+        container.classList.remove('hidden');
+        container.innerHTML = overHtml + targetsHtml;
+
+        container.querySelectorAll('.pool-sec-nav-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const secName = btn.dataset.sector;
+                const targetTab = btn.dataset.tab || 'jp_stock';
+                if (activeTab !== targetTab) {
+                    const tabEl = document.querySelector(`.tab-link[data-tab="${targetTab}"]`);
+                    if (tabEl) tabEl.click();
+                }
+                if (targetTab === 'jp_stock' && industryFilter) {
+                    const hasOpt = [...industryFilter.options].some(o => o.value === secName);
+                    industryFilter.value = hasOpt ? secName : '';
+                } else if (industryFilter) {
+                    industryFilter.value = '';
+                }
+                filterAndRender();
+                closePoolModal();
+            });
+        });
+    }
+
     // 再投資待機資金モーダルの開閉
     async function openPoolModal() {
         const data = await fetchAndUpdateReinvestmentPool();
@@ -1985,6 +2129,8 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         modalRealizedStatsVal.textContent = `${summary.trade_count || 0}取引 (${summary.win_count || 0}勝 ${summary.loss_count || 0}敗 / 勝率 ${(summary.win_rate || 0).toFixed(1)}%)`;
+
+        renderPoolSectorNavigation();
 
         if (trades.length === 0) {
             modalRecentTradesList.innerHTML = '<div style="text-align: center; color: var(--text-muted); padding: 20px;">売却取引の履歴はありません</div>';
@@ -2456,6 +2602,12 @@ document.addEventListener('DOMContentLoaded', () => {
                             ? config.max_stock_allocation_pct
                             : 3.0;
                     }
+                    const maxSecAllocInput = document.getElementById('policy-max-sector-allocation-input');
+                    if (maxSecAllocInput) {
+                        maxSecAllocInput.value = (config.max_sector_allocation_pct !== undefined && config.max_sector_allocation_pct !== null)
+                            ? config.max_sector_allocation_pct
+                            : 15.0;
+                    }
                 }
             } catch (e) {
                 console.error('Failed to load investment policy config:', e);
@@ -2484,6 +2636,8 @@ document.addEventListener('DOMContentLoaded', () => {
             const promptVal = policyPromptTextarea.value.trim();
             const maxAllocInput = document.getElementById('policy-max-allocation-input');
             const maxAllocVal = maxAllocInput ? parseFloat(maxAllocInput.value) : null;
+            const maxSecAllocInput = document.getElementById('policy-max-sector-allocation-input');
+            const maxSecAllocVal = maxSecAllocInput ? parseFloat(maxSecAllocInput.value) : null;
             
             try {
                 const payload = {
@@ -2494,6 +2648,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (maxAllocVal !== null && !isNaN(maxAllocVal)) {
                     payload.max_stock_allocation_pct = maxAllocVal;
                 }
+                if (maxSecAllocVal !== null && !isNaN(maxSecAllocVal)) {
+                    payload.max_sector_allocation_pct = maxSecAllocVal;
+                }
 
                 const res = await fetch('/api/investment-policy', {
                     method: 'POST',
@@ -2501,8 +2658,13 @@ document.addEventListener('DOMContentLoaded', () => {
                     body: JSON.stringify(payload)
                 });
                 if (res.ok) {
-                    if (latestMetadata && maxAllocVal !== null && !isNaN(maxAllocVal)) {
-                        latestMetadata.max_stock_allocation_pct = Math.max(0.5, Math.min(5.0, maxAllocVal));
+                    if (latestMetadata) {
+                        if (maxAllocVal !== null && !isNaN(maxAllocVal)) {
+                            latestMetadata.max_stock_allocation_pct = Math.max(0.5, Math.min(5.0, maxAllocVal));
+                        }
+                        if (maxSecAllocVal !== null && !isNaN(maxSecAllocVal)) {
+                            latestMetadata.max_sector_allocation_pct = Math.max(5.0, Math.min(40.0, maxSecAllocVal));
+                        }
                     }
                     showAlert('投資方針およびAI設定を保存しました。', 'success');
                     closePolicyModal();
@@ -2841,6 +3003,13 @@ document.addEventListener('DOMContentLoaded', () => {
                 🚨 <strong>集中投資アラート（買いすぎ注意）:</strong> ${escapeHtml(concFlag.warning_message || `現在の保有比率 (${concFlag.current_ratio_pct}%) が設定上限 (${concFlag.max_ratio_pct}%) を上回っています。新規買い増しは控えめに検討してください。`)}
             </div>
         ` : '';
+
+        const secFlag = data.sector_concentration_flag || null;
+        const secBannerHtml = (secFlag && (secFlag.is_over_limit || secFlag.is_near_limit)) ? `
+            <div class="sector-alert-banner ${secFlag.is_over_limit ? 'is-over' : 'is-near'}" role="alert">
+                ${escapeHtml(secFlag.warning_message || '')}
+            </div>
+        ` : '';
         let concMetaHtml = '';
         if (!isOverConc && concFlag && concFlag.total_assets > 0) {
             const remBudget = Number(concFlag.remaining_budget_jpy || 0);
@@ -2872,6 +3041,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 </div>
 
                 ${concBannerHtml}
+                ${secBannerHtml}
 
                 <div class="llm-meta-strip">
                     <span>【概算配当利回り】 ${data.estimated_yield}</span>
@@ -3458,6 +3628,14 @@ document.addEventListener('DOMContentLoaded', () => {
                 ? `<span class="rec-mini-badge badge-concentration-over" title="${escapeHtml(recConc.warning_message || '')}">🚨 上限超過 (${Number(recConc.current_ratio_pct).toFixed(1)}% / 上限${Number(recConc.max_ratio_pct).toFixed(1)}%)</span>`
                 : '';
 
+            const recSec = item.sector_concentration_flag || null;
+            let recSecBadge = '';
+            if (recSec && recSec.is_over_limit) {
+                recSecBadge = `<span class="rec-mini-badge badge-sector-over" title="${escapeHtml(recSec.warning_message || '')}">⚠️ 業種超過 (${escapeHtml(recSec.sector_name)} ${Number(recSec.current_ratio_pct).toFixed(1)}%)</span>`;
+            } else if (recSec && recSec.sector_name && recSec.sector_name !== '未分類' && Number(recSec.current_ratio_pct) < 5.0) {
+                recSecBadge = `<span class="rec-mini-badge badge-sector-low">🌿 分散効果高 (${escapeHtml(recSec.sector_name)} ${Number(recSec.current_ratio_pct).toFixed(1)}%)</span>`;
+            }
+
             return `
                 <div class="recommendation-card ${rankClass} mb-3">
                     <div class="card-header">
@@ -3480,9 +3658,10 @@ document.addEventListener('DOMContentLoaded', () => {
                                 </div>
                             </div>
                         </div>
-                        ${(roleBadge || yieldBadge || shieldBadge || contribBadge || currentPriceBadge || targetBuyBadge || capLimitBadge || recConcBadge) ? `
+                        ${(roleBadge || yieldBadge || shieldBadge || contribBadge || currentPriceBadge || targetBuyBadge || capLimitBadge || recConcBadge || recSecBadge) ? `
                             <div class="rec-badge-strip">
                                 ${recConcBadge}
+                                ${recSecBadge}
                                 ${roleBadge}
                                 ${yieldBadge}
                                 ${shieldBadge}

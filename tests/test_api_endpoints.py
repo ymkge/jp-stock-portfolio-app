@@ -1655,9 +1655,9 @@ def test_pipe_format_assets_conversion():
     ]
 
     pipe_text = llm_service_instance._format_assets_to_pipe_lines(sample_assets)
-    assert "コード|銘柄名|業種|現在株価|PER|PBR|ROE|利回り|配当性向|DOE|増配年|配当比|資産比|保有株|スコア|シグナル" in pipe_text
-    assert "7203|トヨタ自動車|輸送用機器|2650円|PER:10.2|PBR:1.1|ROE:12.5%|利回り:3.2%|性向:35.0%|DOE:3.8%|増配:4年|配当比:5.5%|資産比:0%|保有:20株|Score:4|🔥チャンス" in pipe_text
-    assert "9432|NTT|情報・通信業|150円|PER:11.5|PBR:1.3|ROE:14.0%|利回り:3.5%|性向:40.0%|DOE:-|増配:12年|配当比:0%(新規)|資産比:0%|保有:0株|Score:5|💎ダイヤモンド" in pipe_text
+    assert "コード|銘柄名|業種|現在株価|PER|PBR|ROE|利回り|配当性向|DOE|増配年|配当比|資産比|業種比|保有株|スコア|シグナル" in pipe_text
+    assert "7203|トヨタ自動車|輸送用機器|2650円|PER:10.2|PBR:1.1|ROE:12.5%|利回り:3.2%|性向:35.0%|DOE:3.8%|増配:4年|配当比:5.5%|資産比:0%|業種比:0%|保有:20株|Score:4|🔥チャンス" in pipe_text
+    assert "9432|NTT|情報・通信業|150円|PER:11.5|PBR:1.3|ROE:14.0%|利回り:3.5%|性向:40.0%|DOE:-|増配:12年|配当比:0%(新規)|資産比:0%|業種比:0%|保有:0株|Score:5|💎ダイヤモンド" in pipe_text
 
 
 @patch("portfolio_manager.save_portfolio")
@@ -2709,3 +2709,89 @@ def test_portfolio_analysis_concentration_summary_issue404(mock_get_sum, mock_sa
         assert "8306" in over_codes
         assert "9432" in near_codes
         assert "9432" not in over_codes
+
+
+def test_sector_concentration_flag_in_diagnose_and_recommendations_issue405():
+    """Issue #405: 業種別集中フラグ算出(二重計上なし)・ソート抑制・未分類スキップ検証"""
+    # 1. POST /api/llm/diagnose:
+    # 対象銘柄 8306 (銀行業, 100万 = 10%) + 同業他銘柄 8316 (銀行業, DBキャッシュ 100万 = 10%) => 銀行業計 20% (> 上限 15%)
+    mock_target = {"code": "8306", "name": "三菱UFJ", "asset_type": "jp_stock", "industry": "銀行業", "price": "2000", "currency": "JPY"}
+    mock_pf = [
+        {"code": "8306", "asset_type": "jp_stock", "holdings": [{"account_type": "特定", "quantity": 500, "purchase_price": 1500}]},
+        {"code": "8316", "asset_type": "jp_stock", "holdings": [{"account_type": "特定", "quantity": 100, "purchase_price": 8000}]}
+    ]
+    mock_db_cache = {
+        "8306": {"code": "8306", "industry": "銀行業", "price": "1000"},  # 対象銘柄は最新 stock_data が優先され二重計上されない
+        "8316": {"code": "8316", "industry": "銀行業", "price": "10000"}
+    }
+
+    with patch("app.fetch_asset_data_smart_cached", return_value=(mock_target, True)), \
+         patch("app._enrich_stock_data", return_value=([mock_target], {})), \
+         patch("history_manager.get_summary_before", return_value={"total_market_value": 10_000_000}), \
+         patch("portfolio_manager.load_portfolio", return_value=mock_pf), \
+         patch("history_manager.get_latest_daily_data_all", return_value=mock_db_cache), \
+         patch("app.policy_manager_instance.get_max_stock_allocation_pct", return_value=5.0), \
+         patch("app.policy_manager_instance.get_max_sector_allocation_pct", return_value=15.0), \
+         patch("app.llm_service_instance.diagnose_stock") as mock_diag:
+        mock_diag.return_value = {"error": False, "fit_level": "fit", "summary": "OK"}
+        res = client.post("/api/llm/diagnose", json={"code": "8306", "asset_type": "jp_stock"})
+        assert res.status_code == 200
+        sec_flag = res.json()["sector_concentration_flag"]
+        assert sec_flag["sector_name"] == "銀行業"
+        assert sec_flag["sector_market_value"] == 2_000_000
+        assert sec_flag["current_ratio_pct"] == 20.0
+        assert sec_flag["is_over_limit"] is True
+
+    # 2. 未分類セクターは誤超過しないこと
+    from app import _build_sector_concentration_flag
+    sec_unclassified = _build_sector_concentration_flag("未分類", 5_000_000.0, 10_000_000.0, 15.0)
+    assert sec_unclassified["is_over_limit"] is False
+
+    # 3. POST /api/ai-diagnosis/filtered-recommendations: 超過セクター銘柄が後回しにされフラグが付与されること
+    # 総評価額 100万円: 8306(銀行業 20万=20% 超過), 8316(銀行業 0万=未保有だが銀行業全体が20%で超過), 9432(情報・通信業 1万=1% 非超過), 7203(輸送用機器 79万=79% 超過)
+    mock_all = [
+        {
+            "code": "8316", "name": "三井住友", "asset_type": "jp_stock", "industry": "銀行業", "price": "10000", "currency": "JPY",
+            "dividend_yield": "4.2", "doe": "4.0", "pbr": "1.0", "annual_dividend": "420", "score": 15, "holdings": []
+        },
+        {
+            "code": "8306", "name": "三菱UFJ", "asset_type": "jp_stock", "industry": "銀行業", "price": "2000", "currency": "JPY",
+            "dividend_yield": "4.0", "doe": "4.0", "pbr": "1.0", "annual_dividend": "80", "score": 12,
+            "holdings": [{"account_type": "特定", "quantity": 100, "purchase_price": 1500}]  # 20万
+        },
+        {
+            "code": "9432", "name": "NTT", "asset_type": "jp_stock", "industry": "情報・通信業", "price": "100", "currency": "JPY",
+            "dividend_yield": "3.8", "doe": "4.0", "pbr": "1.1", "annual_dividend": "4", "score": 10,
+            "holdings": [{"account_type": "新NISA", "quantity": 100, "purchase_price": 100}]  # 1万
+        },
+        {
+            "code": "7203", "name": "トヨタ", "asset_type": "jp_stock", "industry": "輸送用機器", "price": "2000", "currency": "JPY",
+            "dividend_yield": "3.6", "doe": "3.5", "pbr": "1.0", "annual_dividend": "72", "score": 11,
+            "holdings": [{"account_type": "特定", "quantity": 395, "purchase_price": 1800}]  # 79万
+        }
+    ]
+    with patch("app._get_processed_asset_data", return_value=(mock_all, {})), \
+         patch("scraper.get_exchange_rate_detail", return_value={"rate": 150.0}), \
+         patch("app.policy_manager_instance.get_max_stock_allocation_pct", return_value=50.0), \
+         patch("app.policy_manager_instance.get_max_sector_allocation_pct", return_value=15.0), \
+         patch("app.llm_service_instance.diagnose_filtered_recommendations") as mock_rec:
+        mock_rec.return_value = {
+            "error": False,
+            "recommendations": [
+                {"rank": 1, "code": "9432", "name": "NTT"},
+                {"rank": 2, "code": "8316", "name": "三井住友"}
+            ],
+            "overall_summary": "テスト"
+        }
+        res_rec = client.post(
+            "/api/ai-diagnosis/filtered-recommendations",
+            json={"filtered_codes": ["8316", "8306", "9432", "7203"], "force": True}
+        )
+        assert res_rec.status_code == 200
+        passed_assets = mock_rec.call_args.kwargs["filtered_assets"]
+        # 非超過セクターの 9432 が最優先に来ていること
+        assert passed_assets[0]["code"] == "9432"
+        recs = res_rec.json()["recommendations"]
+        assert recs[0]["sector_concentration_flag"]["is_over_limit"] is False
+        assert recs[1]["sector_concentration_flag"]["is_over_limit"] is True
+        assert recs[1]["sector_concentration_flag"]["sector_name"] == "銀行業"

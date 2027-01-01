@@ -404,9 +404,12 @@
                     </div>
                 </div>
 
-                <div style="font-size: 0.8rem; line-height: 1.5; color: var(--text-muted); background: rgba(59, 130, 246, 0.05); border-left: 3px solid #3b82f6; padding: 8px 12px; border-radius: 4px; margin-bottom: 20px;">
+                <div style="font-size: 0.8rem; line-height: 1.5; color: var(--text-muted); background: rgba(59, 130, 246, 0.05); border-left: 3px solid #3b82f6; padding: 8px 12px; border-radius: 4px; margin-bottom: 16px;">
                     💡 <strong>スマート自動相殺仕様:</strong> 株式を売却すると売却代金がこの待機資金プールに自動ストックされます。次回別の高配当銘柄を登録（新規買付・買い増し）した際、プールから購入代金が自動で差し引かれます。出金時などは「0円クリア」でいつでもリセット可能です。
                 </div>
+
+                <!-- 🧭 再投資セクターナビ (Issue #405) -->
+                <div id="pool-sector-nav-container" class="pool-sector-nav-container hidden"></div>
 
                 <h4 style="margin: 15px 0 10px 0; font-size: 0.95rem; border-bottom: 1px solid var(--border-color); padding-bottom: 6px;">📜 直近の売却取引履歴</h4>
                 <div id="modal-recent-trades-list" style="max-height: 240px; overflow-y: auto;">
@@ -484,6 +487,13 @@
                         <div style="display: flex; align-items: center; gap: 10px;">
                             <input type="number" id="policy-max-allocation-input" min="0.5" max="5.0" step="0.5" value="3.0" style="width: 120px; padding: 8px;">
                             <small style="font-size: 0.8rem; color: #64748b;">設定値（0.5%〜5.0%）を超過した銘柄にはAI診断・おすすめ5選で集中投資警告フラグを表示します。</small>
+                        </div>
+                    </div>
+                    <div class="form-group" style="margin-bottom: 15px;">
+                        <label for="policy-max-sector-allocation-input" style="font-weight: bold;">1業種（セクター）あたりの総資産上限比率 (%)</label>
+                        <div style="display: flex; align-items: center; gap: 10px;">
+                            <input type="number" id="policy-max-sector-allocation-input" min="5.0" max="40.0" step="1.0" value="15.0" style="width: 120px; padding: 8px;">
+                            <small style="font-size: 0.8rem; color: #64748b;">設定値（5.0%〜40.0%）を超過した業種にはAI診断・おすすめ5選で業種集中警告を表示します。</small>
                         </div>
                     </div>
                     <div class="form-group" style="margin-bottom: 15px;">

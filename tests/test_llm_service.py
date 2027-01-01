@@ -1797,3 +1797,39 @@ def test_anomaly_context_prompts_and_cache_issue403(policy_manager):
         rec_prompt = mock_post_rec.call_args.kwargs["json"]["contents"][0]["parts"][0]["text"]
         assert "今月の投資アノマリー・季節性環境" in rec_prompt
         assert "PER 12倍以下" in rec_prompt
+
+
+def test_sector_concentration_prompt_and_cache_issue405(policy_manager):
+    """Issue #405: 業種集中アラートのプロンプト注入・キャッシュ分離検証"""
+    policy_manager.save_config(api_key="test_api_key_dummy_405", max_sector_allocation_pct=15.0)
+    service = LLMDiagnosisService(policy_manager=policy_manager)
+
+    # 1. パイプフォーマットに業種比が出力されること
+    pipe_str = service._format_assets_to_pipe_lines([
+        {"code": "8306", "name": "三菱UFJ", "sector_weight_pct": 22.5, "is_sector_over_limit": True},
+        {"code": "9432", "name": "NTT", "sector_weight_pct": 3.0, "is_sector_over_limit": False}
+    ])
+    assert "業種比:22.5%[超過⚠️]" in pipe_str
+    assert "業種比:3.0%" in pipe_str
+
+    # 2. diagnose_stock で業種集中超過時にキャッシュバイパス＆アラート注入されること
+    mock_json = '{"fit_level": "caution", "confidence_score": 70, "decision_label": "【分散配慮】", "summary": "OK"}'
+    mock_res = MagicMock()
+    mock_res.status_code = 200
+    mock_res.json.return_value = {"candidates": [{"content": {"parts": [{"text": mock_json}]}}]}
+    stock_data = {"code": "8306", "name": "三菱UFJ", "asset_type": "jp_stock", "price": 2000}
+
+    sec_ok = {"sector_name": "銀行業", "is_over_limit": False, "current_ratio_pct": 10.0, "max_ratio_pct": 15.0, "sector_market_value": 1000000}
+    sec_over = {"sector_name": "銀行業", "is_over_limit": True, "current_ratio_pct": 22.0, "max_ratio_pct": 15.0, "sector_market_value": 2200000}
+
+    with patch("requests.post", return_value=mock_res) as mock_post:
+        r1 = service.diagnose_stock(stock_data, {"total_market_value": 10000000}, sector_concentration_flag=sec_ok)
+        assert r1["sector_concentration_flag"]["is_over_limit"] is False
+        assert mock_post.call_count == 1
+
+        r2 = service.diagnose_stock(stock_data, {"total_market_value": 10000000}, sector_concentration_flag=sec_over)
+        assert r2["sector_concentration_flag"]["is_over_limit"] is True
+        assert mock_post.call_count == 2
+        prompt_sent = mock_post.call_args.kwargs["json"]["contents"][0]["parts"][0]["text"]
+        assert "業種（セクター）集中アラート" in prompt_sent
+        assert "銀行業" in prompt_sent

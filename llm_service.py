@@ -80,7 +80,8 @@ class LLMDiagnosisService:
         force: bool = False,
         ttl_seconds: int = DEFAULT_TTL_SECONDS,
         concentration_flag: Optional[Dict[str, Any]] = None,
-        anomaly_context: Optional[Dict[str, Any]] = None
+        anomaly_context: Optional[Dict[str, Any]] = None,
+        sector_concentration_flag: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """
         銘柄データおよびポートフォリオサマリーと投資方針プロンプトに基づき、
@@ -108,6 +109,8 @@ class LLMDiagnosisService:
         prompt_hash = self._get_prompt_hash(policy_prompt)
         cur_over = bool(concentration_flag.get("is_over_limit")) if isinstance(concentration_flag, dict) else False
         cur_max_pct = concentration_flag.get("max_ratio_pct") if isinstance(concentration_flag, dict) else None
+        cur_sec_over = bool(sector_concentration_flag.get("is_over_limit")) if isinstance(sector_concentration_flag, dict) else False
+        cur_max_sec_pct = sector_concentration_flag.get("max_ratio_pct") if isinstance(sector_concentration_flag, dict) else None
         cur_anom_month = anomaly_context.get("month") if isinstance(anomaly_context, dict) else None
         cur_anom_stance = anomaly_context.get("stance") if isinstance(anomaly_context, dict) else None
         now = time.time()
@@ -124,17 +127,23 @@ class LLMDiagnosisService:
                         cached_entry.get("is_over_limit") == cur_over
                         and cached_entry.get("max_ratio_pct") == cur_max_pct
                     )
+                    same_sec = (
+                        bool(cached_entry.get("sector_is_over", False)) == cur_sec_over
+                        and cached_entry.get("max_sector_pct") == cur_max_sec_pct
+                    )
                     same_anom = (
                         cached_entry.get("anomaly_month") == cur_anom_month
                         and cached_entry.get("anomaly_stance") == cur_anom_stance
                     )
 
-                    if not is_expired and same_model and same_hash and same_conc and same_anom:
+                    if not is_expired and same_model and same_hash and same_conc and same_sec and same_anom:
                         res = dict(cached_entry["result"])
                         res["is_cached"] = True
                         res["diagnosed_at"] = cached_entry["diagnosed_at_str"]
                         if concentration_flag is not None:
                             res["concentration_flag"] = concentration_flag
+                        if sector_concentration_flag is not None:
+                            res["sector_concentration_flag"] = sector_concentration_flag
                         if anomaly_context:
                             res["anomaly_context"] = anomaly_context
                         cached_entry["last_accessed"] = now
@@ -148,7 +157,8 @@ class LLMDiagnosisService:
             policy_prompt,
             api_key,
             concentration_flag=concentration_flag,
-            anomaly_context=anomaly_context
+            anomaly_context=anomaly_context,
+            sector_concentration_flag=sector_concentration_flag
         )
 
         # --- 3. キャッシュ保存（エラー結果は絶対にキャッシュしない） ---
@@ -158,6 +168,8 @@ class LLMDiagnosisService:
             result["diagnosed_at"] = diagnosed_at_str
             if concentration_flag is not None:
                 result["concentration_flag"] = concentration_flag
+            if sector_concentration_flag is not None:
+                result["sector_concentration_flag"] = sector_concentration_flag
             if anomaly_context:
                 result["anomaly_context"] = anomaly_context
 
@@ -174,6 +186,8 @@ class LLMDiagnosisService:
                     "prompt_hash": prompt_hash,
                     "is_over_limit": cur_over,
                     "max_ratio_pct": cur_max_pct,
+                    "sector_is_over": cur_sec_over,
+                    "max_sector_pct": cur_max_sec_pct,
                     "anomaly_month": cur_anom_month,
                     "anomaly_stance": cur_anom_stance,
                     "diagnosed_at_str": diagnosed_at_str,
@@ -372,14 +386,16 @@ class LLMDiagnosisService:
         policy_prompt: str,
         api_key: str,
         concentration_flag: Optional[Dict[str, Any]] = None,
-        anomaly_context: Optional[Dict[str, Any]] = None
+        anomaly_context: Optional[Dict[str, Any]] = None,
+        sector_concentration_flag: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         prompt_text = self._build_prompt(
             stock_data,
             portfolio_summary,
             policy_prompt,
             concentration_flag=concentration_flag,
-            anomaly_context=anomaly_context
+            anomaly_context=anomaly_context,
+            sector_concentration_flag=sector_concentration_flag
         )
 
         payload = {
@@ -714,7 +730,8 @@ class LLMDiagnosisService:
         portfolio_summary: Optional[Dict[str, Any]],
         policy_prompt: str,
         concentration_flag: Optional[Dict[str, Any]] = None,
-        anomaly_context: Optional[Dict[str, Any]] = None
+        anomaly_context: Optional[Dict[str, Any]] = None,
+        sector_concentration_flag: Optional[Dict[str, Any]] = None
     ) -> str:
         code = stock_data.get("code", "")
         name = stock_data.get("name", "")
@@ -856,6 +873,20 @@ class LLMDiagnosisService:
             elif mv_val > 0:
                 concentration_text = f"\n- 現在の保有比率: 総資産の {cur_pct:.1f}%（設定上限: {max_pct:.1f}% 以内）"
 
+        # 案件 #405: 業種別集中投資アラート文言の構築
+        sector_conc_text = ""
+        if isinstance(sector_concentration_flag, dict) and sector_concentration_flag.get("sector_market_value", 0) > 0:
+            sec_name = sector_concentration_flag.get("sector_name", "")
+            sec_pct = sector_concentration_flag.get("current_ratio_pct", 0.0)
+            max_sec_pct = sector_concentration_flag.get("max_ratio_pct", 15.0)
+            if sector_concentration_flag.get("is_over_limit"):
+                sector_conc_text = (
+                    f"\n- ⚠️【業種（セクター）集中アラート】: 本銘柄の業種（{sec_name}）はすでに総資産の {sec_pct:.1f}% を占めており、"
+                    f"業種設定上限（{max_sec_pct:.1f}%）を超過しています。セクター分散の観点から新規買い増しは慎重・非推奨として評価してください。"
+                )
+            elif sec_name:
+                sector_conc_text = f"\n- 業種別保有比率（{sec_name}）: 総資産の {sec_pct:.1f}%（上限設定: {max_sec_pct:.1f}%）"
+
         prompt = f"""{policy_prompt}
 
 ---
@@ -881,7 +912,7 @@ class LLMDiagnosisService:
 - 下値参考指標 (定量的安全網データ):
 {downside_metrics['summary_text']}
 - 100銘柄分散投資ポリシーに基づく購入上限参考指標:
-{cap_metrics['summary_text']}{concentration_text}{self._format_anomaly_context_for_prompt(anomaly_context)}
+{cap_metrics['summary_text']}{concentration_text}{sector_conc_text}{self._format_anomaly_context_for_prompt(anomaly_context)}
 
 ---
 
@@ -1610,7 +1641,7 @@ fit_levelの基準:
         #316: 個別銘柄診断基準に対応するため、DOE、連続増配年数、ポートフォリオ配当比率、保有株数を追加。
         """
         lines = []
-        lines.append("コード|銘柄名|業種|現在株価|PER|PBR|ROE|利回り|配当性向|DOE|増配年|配当比|資産比|保有株|スコア|シグナル")
+        lines.append("コード|銘柄名|業種|現在株価|PER|PBR|ROE|利回り|配当性向|DOE|増配年|配当比|資産比|業種比|保有株|スコア|シグナル")
         for a in assets:
             code = a.get("code", "")
             name = a.get("name", "")
@@ -1645,6 +1676,13 @@ fit_levelの基準:
             else:
                 weight_str = "資産比:0%"
 
+            sec_weight_pct = a.get('sector_weight_pct', 0.0) or 0.0
+            is_sec_over = bool(a.get('is_sector_over_limit', False))
+            if sec_weight_pct > 0:
+                sec_weight_str = f"業種比:{sec_weight_pct:.1f}%[超過⚠️]" if is_sec_over else f"業種比:{sec_weight_pct:.1f}%"
+            else:
+                sec_weight_str = "業種比:0%"
+
             score = f"Score:{a.get('score', 0)}"
 
             sig_label = "通常"
@@ -1662,7 +1700,7 @@ fit_levelの基準:
             # 下値メド・仕込み目安（利回り帯別動的算出・現在値上限クランプ、Issue #382）
             down_str = f"仕込:{self._calculate_target_buy_price_hint(a)}"
 
-            line = f"{code}|{name}|{ind}|{price}|{per}|{pbr}|{roe}|{div}|{payout}|{doe}|{consec_str}|{div_contrib_str}|{weight_str}|{qty_str}|{score}|{sig_label}|{down_str}"
+            line = f"{code}|{name}|{ind}|{price}|{per}|{pbr}|{roe}|{div}|{payout}|{doe}|{consec_str}|{div_contrib_str}|{weight_str}|{sec_weight_str}|{qty_str}|{score}|{sig_label}|{down_str}"
             lines.append(line)
         return "\n".join(lines)
 
@@ -1675,7 +1713,8 @@ fit_levelの基準:
         force: bool = False,
         ttl_seconds: int = DEFAULT_TTL_SECONDS,
         max_stock_allocation_pct: Optional[float] = None,
-        anomaly_context: Optional[Dict[str, Any]] = None
+        anomaly_context: Optional[Dict[str, Any]] = None,
+        max_sector_allocation_pct: Optional[float] = None
     ) -> Dict[str, Any]:
         """
         専用プリセット・フィルタ等で絞り込まれた銘柄群の中から、
@@ -1704,13 +1743,15 @@ fit_levelの基準:
         prompt_hash = self._get_prompt_hash(policy_prompt)
 
         max_alloc = max_stock_allocation_pct if max_stock_allocation_pct is not None else self.policy_manager.get_max_stock_allocation_pct()
+        max_sec_alloc = max_sector_allocation_pct if max_sector_allocation_pct is not None else self.policy_manager.get_max_sector_allocation_pct()
         anom_month = (anomaly_context.get("month") or "") if isinstance(anomaly_context, dict) else ""
         anom_stance = (anomaly_context.get("stance") or "") if isinstance(anomaly_context, dict) else ""
 
-        # キャッシュキー作成 (v4: Issue #399 上限比率・超過銘柄 + Issue #403 アノマリー月・スタンスを含める)
+        # キャッシュキー作成 (v5: Issue #399/#403/#405 業種上限比率・超過セクターを含める)
         codes_str = "_".join(sorted([str(a.get("code", "")) for a in filtered_assets]))
         over_codes_str = "_".join(sorted([str(a.get("code", "")) for a in filtered_assets if a.get("is_over_limit")]))
-        cache_key_raw = f"filtered_rec_v4_{codes_str}_{preset_name or ''}_{max_alloc}_{over_codes_str}_{anom_month}_{anom_stance}"
+        over_sectors_str = "_".join(sorted(list({str(a.get("sector_name", "")) for a in filtered_assets if a.get("is_sector_over_limit")})))
+        cache_key_raw = f"filtered_rec_v5_{codes_str}_{preset_name or ''}_{max_alloc}_{over_codes_str}_{anom_month}_{anom_stance}_{max_sec_alloc}_{over_sectors_str}"
         cache_key = hashlib.sha256(cache_key_raw.encode('utf-8')).hexdigest()[:24]
 
         now = time.time()
@@ -1795,9 +1836,9 @@ fit_levelの基準:
    - DOE（3.5%以上下限）の明記、または連続増配（5〜10年以上）や累進配当などの「減配耐性」を最も高く評価し、最上位（コア枠）に選定してください。
 3. 【過熱感の排除】:
    - PBR 1.5倍以下（理想は1.0倍割れ）を優先し、PBR 2.0倍超やPER 20倍超の高バリュエーション銘柄は評価を大幅に割り引いてください。
-4. 【ポートフォリオ配当比率・総資産上限（集中防止と新規分散）】:
-   - 既に保有していて「配当比」が10%〜15%以上の銘柄や、「資産比」が設定上限（{max_alloc:.1f}%）を超過して `[上限超過⚠️]` が付いている銘柄は、買いすぎ・集中投資リスクを避けるため推奨順位を大きく下げ、選出する場合も買い増し非推奨（警告）として記載してください。
-   - 「配当比:0%(新規)」や「資産比:0%」の未保有銘柄、または低シェアの優良銘柄は、ポートフォリオの分散効果が高いとして優先的に推奨してください。
+4. 【ポートフォリオ配当比率・総資産上限・業種上限（集中防止と新規分散）】:
+   - 既に保有していて「配当比」が10%〜15%以上の銘柄、「資産比」が個別上限（{max_alloc:.1f}%）を超過して `[上限超過⚠️]` が付いている銘柄、または「業種比」が業種上限（{max_sec_alloc:.1f}%）を超過して `[超過⚠️]` が付いているセクターの銘柄は、買いすぎ・セクター偏りリスクを避けるため推奨順位を大きく下げ、選出する場合も分散配慮の警告を記載してください。
+   - 「配当比:0%(新規)」「資産比:0%」「業種比:0%〜低比率」の未保有銘柄・低比率セクターの優良銘柄は、ポートフォリオの分散効果が高いとして優先的に推奨してください。
 5. 【100銘柄分散上限目安の明示】:
    - 銘柄ごとの枠組み（コア枠またはサテライト枠）に応じた購入上限金額・比率目安を `investment_cap_str` に明記してください。
 

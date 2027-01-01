@@ -126,3 +126,26 @@ def test_max_stock_allocation_pct_validation_issue399(tmp_path):
     pm.save_config(max_stock_allocation_pct=2.5)
     assert pm.get_max_stock_allocation_pct() == 2.5
     assert math.isfinite(pm.get_max_stock_allocation_pct())
+
+
+def test_max_sector_allocation_pct_validation_issue405(tmp_path):
+    """Issue #405: 1業種総資産上限比率のデフォルト(15.0)・クランプ(5.0〜40.0)・異常値ガード検証"""
+    test_file = os.path.join(str(tmp_path), "policy_405.json")
+    pm = InvestmentPolicyManager(filepath=test_file)
+
+    assert pm.get_max_sector_allocation_pct() == 15.0
+    assert pm.get_masked_config()["max_sector_allocation_pct"] == 15.0
+
+    pm.save_config(max_sector_allocation_pct=1.0)
+    assert pm.get_max_sector_allocation_pct() == 5.0
+
+    pm.save_config(max_sector_allocation_pct=60.0)
+    assert pm.get_max_sector_allocation_pct() == 40.0
+
+    pm.save_config(max_sector_allocation_pct=float("nan"))
+    assert pm.get_max_sector_allocation_pct() == 40.0
+    pm.save_config(max_sector_allocation_pct=True)  # type: ignore
+    assert pm.get_max_sector_allocation_pct() == 40.0
+
+    pm.save_config(max_sector_allocation_pct=20.0)
+    assert pm.get_max_sector_allocation_pct() == 20.0
